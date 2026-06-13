@@ -1,0 +1,141 @@
+# =============================================================================
+# Stage 3 VQA TEST config: Qwen2-0.5B-Instruct for pipeline validation only.
+#
+# This config is NOT for getting real VQA numbers — it's for testing the
+# evaluation pipeline end-to-end with a small LLM. Use the main stage3_vqa.yaml
+# (Qwen2-7B) for actual experiments.
+#
+# Key differences from stage3_vqa.yaml:
+#   - LLM: Qwen2-0.5B-Instruct (hidden_size=896) instead of Qwen2-7B (3584)
+#   - projector.llm_dim and proj_hidden_dim must match: 896
+#   - Smaller LoRA rank
+#
+# All `model.*` fields are IDENTICAL to stage3_vqa.yaml so that the same
+# Stage 1/2 checkpoint loads cleanly into both configs.
+# =============================================================================
+
+# ============================================
+# Model (Stage 2 architecture — frozen, IDENTICAL to stage3_vqa.yaml)
+# ============================================
+model:
+  vision_encoder:
+    name: siglip
+    checkpoint: /root/cjz/siglip
+    freeze: true
+  feature_adapter:
+    enable: true
+    hidden_dim: null
+    num_layers: 2
+  slot_attention:
+    num_slots: 11
+    slot_dim: 256              # matches Stage 1/2
+    num_iterations: 3
+    num_iterations_first: 3
+    num_iterations_other: 2
+    hidden_dim: 1024           # matches Stage 1/2
+  learned_init:
+    enable: true
+  predictor:
+    num_layers: 1
+    num_heads: 4
+  decoder:
+    enable: true
+    type: dinosaur
+    hidden_dim: 1024
+    num_layers: 4
+    num_heads: 8
+
+observation:
+  enable_motion: true
+  enable_morphology: true
+  clamp_kurtosis: 6.0
+
+trajectory_encoder:
+  input_dim: 25
+  hidden_dim: 128
+  output_dim: 64
+  kernel_size: 5
+  num_layers: 3
+
+presence:
+  enable: true
+  hidden_dim: 128
+
+memory:
+  enable: true
+  phase: B
+  visibility_threshold: 0.5
+  patch_feat_dim: 1152
+  traj_summary_window: 5
+  ema_momentum: 0.9
+  w_identity: 0.3
+  w_position: 0.2
+  w_state: 0.2
+  w_patch: 0.2
+  w_trajectory: 0.1
+  reid_threshold: 0.3
+  position_sigma: 0.1
+
+# ============================================
+# Typed Object Token Projector
+# Aligned with Qwen2-0.5B hidden size (896)
+# Token capacity matches main config (M=16, J=8 → 144 visual tokens)
+# ============================================
+projector:
+  slot_dim: 256              # overridden by model.slot_attention.slot_dim at runtime; kept here for clarity
+  traj_dim: 64
+  obs_dim: 25
+  event_dim: 2
+  llm_dim: 3584
+  proj_hidden_dim: 3584
+  num_proj_layers: 2
+  max_objects: 16
+  num_segments: 8            # 4 → 8 (designed-spec value; 144 visual tokens total)
+  segmentation_strategy: uniform
+  visibility_threshold: 0.5
+  importance_protect_radius: 4
+  importance_search_radius: 6
+  min_segment_len: 2
+  w_reid: 1.0
+  w_visible_change: 0.75
+  w_state_change: 0.5
+
+# ============================================
+# LLM (Qwen2-0.5B-Instruct for pipeline test)
+# ============================================
+llm:
+  model_name: "/root/autodl-tmp/Qwen2-7B-Instruct"
+  lora:
+    r: 128
+    alpha: 256
+    dropout: 0.05
+    target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]   # LLaVA-1.5 standard
+
+# ============================================
+# Data config (only used if resuming training, not for eval-only)
+# ============================================
+data:
+  train_annotation: "train_100k.json"
+  val_annotation: null
+  video_dir: "/root/autodl-tmp/ActivityNet_Train_Videos_Video-ChatGPT/activitynet_videos"
+  num_frames: 100
+  image_size: 384
+  max_length: 2048
+  batch_size: 2
+  val_batch_size: 1
+  num_workers: 4
+
+trainer:
+  max_epochs: 3
+  log_every_n_steps: 50
+  gradient_clip_val: 1.0
+  accumulate_grad_batches: 1
+
+optimizer:
+  lr: 0.00002
+  weight_decay: 0.0
+  betas: [0.9, 0.999]
+
+scheduler:
+  name: cosine
+  warmup_steps: 100

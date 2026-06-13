@@ -1,0 +1,259 @@
+# =============================================================================
+# Stage 1 — Route C Rescue (from scratch, with L_SC): weak L_reg + weak L_CL + weak L_SC
+# =============================================================================
+#
+# Motivation (from Route C @ 42.5k diagnosis):
+#   - Pure-recon at step 12.5k–15k already drifted to pos=28–32% in `obs`.
+#     Long L_rec phase alone is not safe.
+#   - L_CL alone at weight 0.01 produced rising loss_rec (2.00→2.28) and dead
+#     slot ratio climbing to 25.7% by step 37.5k → "碎片瓷砖" failure mode.
+#   - Best snapshot in the whole run: step 22.5k (just L_CL ramp), loss_rec=2.00,
+#     obs pos=11.8%, dyn=31.2%, dead=0.8%. Slots were healthiest exactly when
+#     L_CL was at 50% ramp — the small dose actually *fixed* the pure-recon
+#     positional drift. So L_CL is not the enemy at low dose.
+#   - User insight: L_reg, while risky alone (B2 → 91% positional), strongly
+#     suppresses fragmentation because its "push redundant slot toward uniform"
+#     mechanism *opposes* L_CL's "concentrate semantic patches" tendency.
+#   - L_SC: B4 (batch_contrast=false) collapsed immediately (acc=1.0 via
+#     spatial-grid shortcut). batch_contrast=true was never tested at scale;
+#     enable it here at a reduced weight as the final stabilization layer.
+#
+# Recipe (50k step from scratch — NO --load_from):
+#   0      – 1500  : pure L_rec   (warmup; SRL inactive)
+#   1500   – 4500  : + L_reg      (phase=0.3, weight=0.05, k=3)
+#                    → diversify slots before L_CL kicks in
+#   4500   – 15000 : + L_CL       (weight=0.005, warmup 1000)
+#                    → half the Route C weight; less fragmentation pressure
+#   15000  – 50000 : + L_CL + L_SC (weight=0.02, batch_contrast=true, warmup 1000)
+#                    → temporal slot identity with cross-video hard negatives;
+#                      40% of Route C's 0.05 because batch_contrast=true at this
+#                      weight has not been verified yet.
+#
+# Effective L_reg strength: 0.3 × 0.05 = 0.015 (B2 had 0.1, ~7× stronger).
+# Effective L_CL strength:  0.005       (Route C had 0.01, 2× weaker).
+# Effective L_SC strength:  0.02        (Route C had 0.05, 2.5× weaker).
+#
+# LR: peak 1.5e-4 (down from 4e-4); the high LR in Route C is implicated in
+# the loss_rec drift even before L_CL.
+#
+# Why this short pure-L_rec warmup (only 1.5k) is safe:
+#   B3 (L_CL from step 0 with 1k warmup) was healthy at 10k step; A1 (pure
+#   L_rec 5k) was healthy. Route C only started drifting after step 12.5k of
+#   pure recon. 1.5k is well inside the safe zone for slot initialization.
+#
+# Usage (from scratch):
+#   bash scripts/run_stage1_ablation.sh ROUTEC_RESCUE
+#
+# Metrics exposed in train.log (every val_check_interval steps):
+#   obs/seg block:
+#     median_std, positional_ratio, dynamic_ratio
+#     mass_conc_median, spatial_disp_median, frag_ratio   (new: catches "碎片瓷砖")
+#     (seg also reports dead_ratio)
+#   train/contrast_acc, train/contrast_weight_eff         (appears once L_SC activates)
+#   train/srl_phase_reg / srl_phase_cl, train/srl_weight_eff
+#   train/loss, train/loss_rec, train/loss_srl, train/loss_contrast
+#
+# Milestone snapshots are saved automatically but DO NOT auto-rollback. To
+# manually rewind, kill the run and `--resume_from <milestone>.ckpt`.
+# =============================================================================
+
+data_type: real_video
+data_has_gt: false
+
+# ============================================
+# Model (same as Route C; no architectural change)
+# ============================================
+model:
+  vision_encoder:
+    name: siglip
+    checkpoint: /root/cjz/siglip
+    freeze: true
+
+  feature_adapter:
+    enable: true
+    hidden_dim: null
+    num_layers: 2
+
+  slot_attention:
+    num_slots: 11
+    slot_dim: 256
+    num_iterations: 3
+    num_iterations_first: 3
+    num_iterations_other: 2
+    hidden_dim: 1024
+
+  learned_init:
+    enable: true
+
+  predictor:
+    num_layers: 1
+    num_heads: 4
+
+  decoder:
+    enable: true
+    type: dinosaur
+    hidden_dim: 1024
+    num_layers: 4
+    num_heads: 8
+
+  presence_estimator:
+    enable: false
+
+# ============================================
+# Data (unchanged)
+# ============================================
+data:
+  video_dir: "/root/autodl-tmp/ActivityNet_Train_Videos_Video-ChatGPT/activitynet_videos"
+  num_frames: 100
+  chunk_size: 8
+  image_size: 384
+  batch_size: 32
+  num_workers: 8
+  prefetch_factor: 4
+  val_ratio: 0.02
+  horizontal_flip: true
+
+  spatial_aug:
+    enable: false
+
+  scene_cut:
+    enable: true
+    method: hsv_bhattacharyya
+    threshold: 0.35
+    h_bins: 50
+    s_bins: 60
+    prefer_same_shot_chunks: true
+    max_retries: 3
+
+# ============================================
+# Loss
+# ============================================
+loss:
+  reconstruction:
+    weight: 1.0
+    type: mse
+
+  # --- L_SC: SlotContrast with hard cross-video negatives ---
+  # B4 (batch_contrast=false) showed slots solve InfoNCE trivially via the
+  # spatial-grid shortcut (acc=1.0 by step 500). batch_contrast=true adds
+  # cross-video negatives so the spatial shortcut no longer discriminates,
+  # forcing slots to encode actual semantic content for temporal matching.
+  # Weight 0.02 (40% of Route C's 0.05) because batch_contrast=true variant
+  # has not been verified yet — start conservative.
+  contrast:
+    weight: 0.05
+    start_steps: 1500
+    warmup_steps: 1500
+    temperature: 0.1
+    batch_contrast: true
+
+  srl:
+    enable: true
+    schedule: step
+
+    # --- L_reg: gentle, short window, acts as L_CL counter-force ---
+    # B2 used phase_weight=1.0, reg_weight=0.1, k=5 → 91% positional collapse.
+    # Here:  effective strength = 0.3 × 0.05 = 0.015 (~1/7 of B2)
+    #        topk=3 instead of 5 (fewer redundant pairs touched per step)
+    #        only 1500-4500 (3k window after 1.5k pure-L_rec warmup)
+    # Steps 0..1499 have reg_start=1500 > step → reg inactive, and
+    # cl_start=4500 > step → cl inactive ⇒ srl_mode="none" (pure recon).
+    reg_start_steps: 0
+    reg_end_steps: 5000
+    reg_phase_weight: 0.3
+    reg_weight: 0.05
+    reg_k: 5
+
+    # --- L_CL: weak, long phase ---
+    # Route C used cl_weight=0.01 → loss_rec drifted up + dead% reached 25.7%.
+    # Halved here. L_reg's pre-shaping should also reduce L_CL's room to
+    # fragment slots. Stays active during L_SC phase too.
+    cl_start_steps: 10000
+    cl_warmup_steps: 1000
+    cl_weight: 0.05
+    # cl_end is implicit (runs to end of training). Stays active during L_SC.
+    enc_cons_weight: 0.25
+    dec_cons_weight: 1.0
+    temperature: 0.1
+    base_temperature: 0.1
+    topk: 16
+    group_frame: 4
+    patch_sample_size: 128
+    contrast_dim: 256
+    smoothness_weight: 0.005
+
+  presence:
+    weight: 0.0
+
+  # ---- Content-Anchoring loss (L_align) ----
+  # Breaks the slot channel-code shortcut diagnosed by the slot-content probe
+  # (appearance linearly decodable R²≈0.47 but invisible to cosine, B−C≈0.04).
+  # Forces each slot vector to predict the attention-pooled SigLIP appearance of
+  # its own attended region. Disabled by default → enable for the anchored run.
+  # Validation signal: re-run scripts/probe_slot_content.py; B−C should rise
+  # well above the 0.043 baseline and align_cos should climb during training.
+  align:
+    enable: true           # content-anchored run (probe B−C baseline ≈0.043)
+    weight: 0.5
+    start_steps: 0         # can delay to e.g. after slots specialize
+    warmup_steps: 2000
+    vision_dim: 1152       # raw SigLIP hidden size
+    num_layers: 2
+    detach_target: true    # frozen SigLIP target; pull slot → appearance only
+    visibility_threshold: 0.5
+
+# ============================================
+# Trainer — short run, frequent val for tight diagnostic loop
+# ============================================
+trainer:
+  max_steps: 50000
+  max_epochs: -1
+  log_every_n_steps: 250
+  val_check_interval: 2500
+  check_val_every_n_epoch: null
+  gradient_clip_val: 0.05
+
+# ============================================
+# Optimizer / Scheduler — LR reduced from 4e-4 to 1.5e-4
+# ============================================
+optimizer:
+  name: adamw
+  lr: 0.00015
+  weight_decay: 0.0
+  betas: [0.9, 0.999]
+
+scheduler:
+  name: cosine
+  warmup_steps: 1500
+  min_lr: 0.000002
+
+# ============================================
+# Checkpoint
+# ============================================
+checkpoint:
+  save_top_k: 1
+  monitor: val/loss
+  mode: min
+  # Milestone snapshots disabled. Only ModelCheckpoint's last.ckpt /
+  # best.ckpt are kept; manual rollback uses those. Flip to true to
+  # re-enable auto-derived milestones (before_lcl@cl_start-1,
+  # before_lsc@sc_start-1) plus any explicit `milestones:` entries.
+  milestones_enabled: false
+
+# ============================================
+# In-train slot diagnostics (incl. new fragmentation metrics)
+# ============================================
+diagnostics:
+  enable_centroid_stats: true
+  centroid_std_positional_threshold: 0.03
+  centroid_std_dynamic_threshold: 0.07
+  dead_slot_mass_ratio: 0.05
+  # Fragmentation detection: catches the "scattered tiles" failure that
+  # centroid_std misses (a slot whose mass jumps across disconnected tiles
+  # still scores as "dynamic"). Slot flagged when both hold:
+  #   mass_concentration < 0.40  (top 3% patches hold <40% of mass)
+  #   spatial_dispersion > 0.06  (mass spread across the image)
+  fragmentation_topk_fraction: 0.03
+  fragmentation_concentration_threshold: 0.40
+  fragmentation_dispersion_threshold: 0.06
+  train_every_n_steps: 0

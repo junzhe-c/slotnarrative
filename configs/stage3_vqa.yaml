@@ -1,0 +1,224 @@
+# =============================================================================
+# Stage 3: Video QA Fine-tuning — BEST CONFIG (aggressive optimal recipe)
+# =============================================================================
+#
+# Strategy: directly aim for the best result rather than incremental ablation.
+# Combined fixes:
+#   1. Differential LR (LLaVA-1.5 standard): LoRA gets 10x larger LR than projector
+#   2. Increased token capacity: M=16, J=8 → 144 tokens (vs Slot-VLM 192)
+#   3. Reduced max_length: 2048 → 1024 (frees 50% memory, 30% throughput)
+#   4. More dataloader workers + prefetch
+#   5. Qwen2-7B-Instruct (not base)
+#
+# Expected ActivityNet-QA accuracy: 0.48 - 0.52
+# (Previous: 0.387 with M=11, J=4, lr=2e-5 across all params)
+#
+# Reference recipes for comparison:
+#   LLaVA-1.5 LoRA: projector_lr=2e-5, llm_lora_lr=2e-4, 1 epoch
+#   LLaVA-OneVision: projector_lr=1e-5, llm_lr=1e-5, vision_lr=2e-6, 1 epoch
+#   Slot-VLM: 100 epoch SA pretrain + 3 epoch instr tuning, 192 tokens, frozen LLM
+#
+# IMPORTANT: All `model.*` and decoder fields MUST match Stage 1 / Stage 2
+# checkpoint architecture exactly, otherwise load_state_dict fails on shape
+# mismatches. Current values reflect the Stage 1 chunk=8 run that produced
+# val/loss_rec ≈ 1.88 (slot_dim=256, hidden_dim=1024, decoder=dinosaur).
+# =============================================================================
+
+# ============================================
+# Model (Stage 2 architecture — frozen)  MUST match Stage 1/2 ckpt
+# ============================================
+model:
+  vision_encoder:
+    name: siglip
+    checkpoint: /root/cjz/siglip
+    freeze: true
+  feature_adapter:
+    enable: true
+    hidden_dim: null
+    num_layers: 2
+  slot_attention:
+    num_slots: 11
+    slot_dim: 256              # matches Stage 1/2
+    num_iterations: 3
+    num_iterations_first: 3
+    num_iterations_other: 2
+    hidden_dim: 1024           # matches Stage 1/2
+  learned_init:
+    enable: true
+  predictor:
+    num_layers: 1
+    num_heads: 4
+  # Transformer decoder — matches Stage 1/2 (NOT mlp).
+  # decoder is never invoked during Stage 3 forward (rec loss disabled),
+  # but its weights must exist in the ckpt to load cleanly.
+  decoder:
+    enable: true
+    type: dinosaur
+    hidden_dim: 1024           # d_model = slot_dim
+    num_layers: 4
+    num_heads: 8
+
+observation:
+  enable_motion: true
+  enable_morphology: true
+  clamp_kurtosis: 6.0
+
+trajectory_encoder:
+  input_dim: 25
+  hidden_dim: 128
+  output_dim: 64
+  kernel_size: 5
+  num_layers: 3
+
+presence:
+  enable: true
+  hidden_dim: 128
+
+memory:
+  enable: true
+  phase: B
+  visibility_threshold: 0.5
+  patch_feat_dim: 1152
+  traj_summary_window: 5
+  ema_momentum: 0.9
+  w_identity: 0.3
+  w_position: 0.2
+  w_state: 0.2
+  w_patch: 0.2
+  w_trajectory: 0.1
+  reid_threshold: 0.3
+  position_sigma: 0.1
+
+# ============================================
+# Typed Object Token Projector (trainable)
+# ============================================
+# Token capacity:
+#   max_objects: 16  (Memory Bank inventory expansion may exceed K=11 on long
+#                     ActivityNet videos via re-ID events)
+#   num_segments: 8  (2x finer temporal granularity vs the K-aligned default)
+#   Total visual tokens: 16 + 8*16 = 144 (vs Slot-VLM's 192)
+projector:
+  slot_dim: 256              # overridden by model.slot_attention.slot_dim at runtime; kept here for clarity
+  traj_dim: 64
+  obs_dim: 25
+  event_dim: 2
+  llm_dim: 3584
+  proj_hidden_dim: 3584
+  num_proj_layers: 2
+  max_objects: 16
+  num_segments: 8            # 4 → 8 (designed-spec value; 144 visual tokens total)
+  segmentation_strategy: uniform
+  visibility_threshold: 0.5
+  importance_protect_radius: 4
+  importance_search_radius: 6
+  min_segment_len: 2
+  w_reid: 1.0
+  w_visible_change: 0.75
+  w_state_change: 0.5
+
+  # ---- Identity / appearance source (Plan A) ----
+  # Probe verdict (outputs/probe_slot_content.json): slot vectors are
+  # channel-dominated — appearance is linearly decodable (R²=0.48) but
+  # invisible to cosine (B−C=0.03). Identity prototypes therefore aggregate
+  # the attention-pooled SigLIP appearance (1152-d) instead of slot vectors,
+  # and segment state tokens carry the pooled appearance too.
+  # Set identity_source: slot + use_state_appearance: false for the legacy
+  # ablation arm.
+  identity_source: pooled_patch       # pooled_patch | slot
+  appearance_dim: 1152                # raw SigLIP hidden size
+  use_state_appearance: true
+
+  # ---- Fragment filtering (inventory selection) ----
+  # Down-weights scattered background slots so they don't enter the object
+  # list or pollute identity prototypes. "none" reproduces old behaviour.
+  frag_filter_mode: mass_entropy      # none | mass_entropy | peak
+  frag_weight_floor: 0.1
+
+  # ---- Patch bypass (dual-channel) ----
+  # Adds 64 patch tokens (4 frames × 4×4 grid) from raw SigLIP features
+  # alongside the 144 object tokens, giving the LLM a direct, spatially
+  # resolved view for fine-grained Color/Spatial/Object/Number questions.
+  # Total visual tokens = 144 + 64 = 208.
+  # Patch bypass OFF for this run: the −1.39pt dual-channel result showed
+  # randomly-initialized patch tokens act as noise in a frozen LLM. Revisit
+  # (Phase 2, with self-attn + 2D RoPE) only after the object channel carries
+  # real content via identity_source: pooled_patch.
+  use_patch_bypass: false
+  patch_feat_dim: 1152                # raw SigLIP hidden size
+  patch_num_frames: 4
+  patch_grid_size: 4
+
+# ============================================
+# LLM (Qwen2-7B-Instruct with LoRA)
+# ============================================
+llm:
+  model_name: "/root/autodl-tmp/Qwen2-7B-Instruct"
+  lora:
+    r: 128
+    alpha: 256
+    dropout: 0.05
+    target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]   # LLaVA-1.5 standard
+
+# ============================================
+# Data
+# ============================================
+data:
+  train_annotation: "train_100k.json"
+  val_annotation: null
+  video_dir: "/root/autodl-tmp/ActivityNet_Train_Videos_Video-ChatGPT/activitynet_videos"
+  num_frames: 100
+  image_size: 384
+
+  # MUST match the chat template used at eval (_build_inference_prompt_ids).
+  # Both default to this string, but set it explicitly to avoid any future
+  # train/eval system-prompt drift.
+  system_prompt: "You are a helpful assistant."
+
+  # Scene-cut detection — same detector/threshold as Stage 1/2 so the frozen
+  # encoder + memory bank behave identically. Also drives the scene-aware
+  # clip-level object_index_map (no blind identity carry across a cut).
+  scene_cut:
+    enable: true
+    method: hsv_bhattacharyya
+    threshold: 0.35
+    h_bins: 50
+    s_bins: 60
+
+  # Actual content: ~250 tokens text + 144 visual = ~400 tokens. 1024 is plenty.
+  max_length: 1024
+
+  batch_size: 8
+  val_batch_size: 2
+
+# ============================================
+# Trainer
+# ============================================
+trainer:
+  max_epochs: 3                  # same as Slot-VLM
+  # TB/CSV: flush every N *optimizer* steps. train.log: same N but keyed off *micro-batches*
+  # (tqdm ticks) so lines appear with accumulate_grad_batches>1.
+  log_every_n_steps: 100
+  gradient_clip_val: 1.0
+  accumulate_grad_batches: 4     # eff batch = 2 GPU × 8 × 4 = 64
+  # Full ckpt under step_snapshots/ every N **micro-batches** on rank 0 (tqdm), not global_step.
+  save_every_steps: 2000
+
+# ============================================
+# DIFFERENTIAL LR (the key fix)
+#
+# Previously both projector and LoRA used 2e-5 — LoRA was severely undertrained.
+# LLaVA-1.5 standard is projector=2e-5, LoRA=2e-4 (10x larger).
+# ============================================
+optimizer:
+  projector_lr: 0.00002          # 2e-5 (LLaVA-1.5 mm_projector_lr)
+  llm_lora_lr:  0.0002           # 2e-4 (LLaVA-1.5 LoRA learning_rate)
+  weight_decay: 0.0
+  betas: [0.9, 0.999]
+
+# ============================================
+# Scheduler (cosine with warmup, LLaVA-style)
+# ============================================
+scheduler:
+  name: cosine
+  warmup_ratio: 0.03             # LLaVA standard
+  min_lr_ratio: 0.001            # final lr = max_lr * 0.001

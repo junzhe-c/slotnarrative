@@ -1,0 +1,44 @@
+# Slot Video Encoder - Stage 1 Dependencies
+# ==========================================
+
+# PyTorch (choose based on your CUDA version)
+# ------------------------------------------
+# CUDA 11.8:
+# pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cu118
+# CUDA 12.1:
+# pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cu121
+# CPU only:
+# pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cpu
+
+torch>=2.1.0
+torchvision>=0.16.0
+
+# Vision encoder
+transformers>=4.40.0
+timm>=0.9.12
+
+# Data loading
+datasets>=2.18.0
+decord>=0.6.0
+opencv-python>=4.8.0
+pillow>=10.0.0
+av>=11.0.0
+
+# Tensor operations
+einops>=0.7.0
+numpy>=1.24.0
+
+# Config and logging
+pyyaml>=6.0
+tqdm>=4.66.0
+tensorboard>=2.15.0
+
+# Visualization
+matplotlib>=3.7.0
+
+# Optional: WebDataset format
+# webdataset>=0.2.0
+# tensorflow-datasets>=4.9.0
+
+# Optional: Experiment tracking
+# wandb>=0.16.0
