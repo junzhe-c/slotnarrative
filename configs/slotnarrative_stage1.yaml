@@ -198,7 +198,18 @@ loss:
     start_steps: 0         # can delay to e.g. after slots specialize
     warmup_steps: 2000
     vision_dim: 1152       # raw SigLIP hidden size
-    num_layers: 2
+    # g = LINEAR (single layer) for the go/no-go arm. The probe's go/no-go is
+    # raw-slot B−C (cos over normalized slot vectors) — the SAME geometry that
+    # downstream re-ID / identity prototypes read. L_align optimizes
+    # cos(g(slot), target), so we want g as close to that metric as possible.
+    # A linear, full-rank W:256→1152 has no null space in slot space, so
+    # cos(W·slotᵢ, W·slotⱼ)↑ forces raw cos(slotᵢ,slotⱼ)↑ — the alignment
+    # lands in the geometry the probe and downstream actually use. A 2-layer
+    # MLP g can absorb the content routing nonlinearly, raising align_cos (and
+    # even leaving the LINEAR probe R²(slot)) while raw-slot B−C barely moves →
+    # an UNATTRIBUTABLE false NO-GO. Use num_layers: 2 only as a capacity
+    # contrast arm; decide go/no-go on this linear arm.
+    num_layers: 1
     detach_target: true    # frozen SigLIP target; pull slot → appearance only
     visibility_threshold: 0.5
 
