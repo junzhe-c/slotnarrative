@@ -232,7 +232,9 @@ scheduler:
 # ============================================
 checkpoint:
   save_top_k: 1
-  monitor: val/loss
+  # Total loss changes definition when scheduled auxiliary losses turn on, so
+  # values before/after L_CL or L_SC are not comparable for checkpoint ranking.
+  monitor: val/loss_rec
   mode: min
   # Milestone snapshots disabled. Only ModelCheckpoint's last.ckpt /
   # best.ckpt are kept; manual rollback uses those. Flip to true to

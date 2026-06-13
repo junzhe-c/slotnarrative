@@ -503,12 +503,18 @@ class ObjectMemoryBank(nn.Module):
                                     (self.w_patch_cut / wn) * sim_patch
                                 )
                             else:
+                                wn = (
+                                    self.w_identity + self.w_position +
+                                    self.w_state + self.w_patch +
+                                    self.w_trajectory
+                                )
+                                wn = wn if wn > 1e-6 else 1.0
                                 score_matrix[r] = (
-                                    self.w_identity * sim_identity +
-                                    self.w_position * sim_position +
-                                    self.w_state * sim_state +
-                                    self.w_patch * sim_patch +
-                                    self.w_trajectory * sim_traj
+                                    (self.w_identity / wn) * sim_identity +
+                                    (self.w_position / wn) * sim_position +
+                                    (self.w_state / wn) * sim_state +
+                                    (self.w_patch / wn) * sim_patch +
+                                    (self.w_trajectory / wn) * sim_traj
                                 )
 
                         row_best_scores = score_matrix.max(dim=1).values

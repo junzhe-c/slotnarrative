@@ -82,6 +82,7 @@ class ObjectObservationExtractor(nn.Module):
         attention: torch.Tensor,
         vision_features: Optional[torch.Tensor] = None,
         attention_slot_normalized: Optional[torch.Tensor] = None,
+        scene_cut_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Extract per-object observation.
@@ -96,6 +97,8 @@ class ObjectObservationExtractor(nn.Module):
                 in AttentionStatistics. Strongly recommended for real video
                 pipelines — otherwise observation[..., 2] (mass) collapses to
                 a near-constant 1/N.
+            scene_cut_mask: (B, T-1) bool, forwarded to motion extraction so
+                cross-shot frame differences are not treated as optical flow.
 
         Returns:
             observation: (B, T, K, D_o) where D_o depends on enabled sources
@@ -113,7 +116,11 @@ class ObjectObservationExtractor(nn.Module):
         if self.enable_motion:
             assert vision_features is not None, \
                 "vision_features required when enable_motion=True"
-            motion_stats = self.motion(vision_features, attention)  # (B, T, K, 6)
+            motion_stats = self.motion(
+                vision_features,
+                attention,
+                scene_cut_mask=scene_cut_mask,
+            )  # (B, T, K, 5)
             parts.append(motion_stats)
         
         # Source C: Morphology statistics (8d)

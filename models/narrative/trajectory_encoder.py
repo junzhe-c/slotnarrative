@@ -130,6 +130,7 @@ class OpticalFlowPooling(nn.Module):
         self,
         vision_features: torch.Tensor,
         attention: torch.Tensor,
+        scene_cut_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Compute per-slot optical flow features for all frames.
@@ -138,6 +139,8 @@ class OpticalFlowPooling(nn.Module):
             vision_features: (B, T, N, D) raw SigLIP features (NOT adapted).
                              Should be detached (no grad through flow computation).
             attention: (B, T, K, N) attention maps (already detached from SA)
+            scene_cut_mask: (B, T-1) bool. Flow at frame t is zeroed when
+                transition (t-1)->t is a hard cut.
             
         Returns:
             flow_stats: (B, T, K, 5) per-slot flow features
@@ -145,6 +148,13 @@ class OpticalFlowPooling(nn.Module):
         """
         B, T, K, N = attention.shape
         device = attention.device
+
+        cut_mask = None
+        if scene_cut_mask is not None and scene_cut_mask.numel() > 0:
+            cut_mask = scene_cut_mask.to(device=device, dtype=torch.bool)
+            if cut_mask.dim() == 1:
+                cut_mask = cut_mask.unsqueeze(0).expand(B, -1)
+            cut_mask = cut_mask[:, : max(T - 1, 0)]
         
         flow_stats_list = []
         
@@ -196,6 +206,12 @@ class OpticalFlowPooling(nn.Module):
                 flow_mag,       # 1d
                 slot_energy,    # 1d
             ], dim=-1)  # (B, K, 5)
+
+            if cut_mask is not None and (t - 1) < cut_mask.shape[1]:
+                frame_flow_stats = frame_flow_stats.masked_fill(
+                    cut_mask[:, t - 1].view(B, 1, 1),
+                    0.0,
+                )
             
             flow_stats_list.append(frame_flow_stats)
         
@@ -411,39 +427,71 @@ class TrajectoryEncoder(nn.Module):
         
         return torch.cat([g, diff1, diff2], dim=-1)  # (B, T, K, 3*D)
     
-    def forward(self, spatial_descriptors: torch.Tensor) -> torch.Tensor:
+    def _forward_contiguous(self, spatial_descriptors: torch.Tensor) -> torch.Tensor:
+        """Encode a sequence known to contain no scene boundary."""
+        B, T, K, D = spatial_descriptors.shape
+
+        g_plus = self._append_temporal_diffs(spatial_descriptors)
+        x = g_plus.permute(0, 2, 3, 1).reshape(B * K, -1, T)
+
+        for conv, norm, act in zip(self.convs, self.norms, self.acts):
+            x = conv(x)
+            x = x.permute(0, 2, 1)
+            x = norm(x)
+            x = act(x)
+            x = x.permute(0, 2, 1)
+
+        x = x.permute(0, 2, 1)
+        x = x.reshape(B, K, T, -1)
+        return x.permute(0, 2, 1, 3)
+
+    def forward(
+        self,
+        spatial_descriptors: torch.Tensor,
+        scene_cut_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """
         Args:
             spatial_descriptors: (B, T, K, D_in) raw per-slot spatial descriptors
                 Step 1: D_in=12 (attention stats only)
                 Step 2: D_in=17 (attention stats 12d + flow 5d)
+            scene_cut_mask: (B, T-1) bool. Each shot is encoded independently
+                so temporal differences and causal-convolution history do not
+                leak across a hard cut.
                 
         Returns:
             trajectory: (B, T, K, D_out) trajectory features
         """
         B, T, K, D = spatial_descriptors.shape
-        
-        # Step 1: Append temporal diffs → (B, T, K, 3*D)
-        g_plus = self._append_temporal_diffs(spatial_descriptors)
-        
-        # Step 2: Reshape for conv1d — process each slot independently
-        # (B, T, K, 3D) → (B*K, 3D, T)
-        x = g_plus.permute(0, 2, 3, 1).reshape(B * K, -1, T)
-        
-        # Step 3: Causal conv stack
-        for conv, norm, act in zip(self.convs, self.norms, self.acts):
-            x = conv(x)                    # (B*K, C, T)
-            x = x.permute(0, 2, 1)         # (B*K, T, C) for LayerNorm
-            x = norm(x)
-            x = act(x)
-            x = x.permute(0, 2, 1)         # (B*K, C, T) back for next conv
-        
-        # Step 4: Reshape back → (B, T, K, D_out)
-        x = x.permute(0, 2, 1)            # (B*K, T, D_out)
-        x = x.reshape(B, K, T, -1)        # (B, K, T, D_out)
-        x = x.permute(0, 2, 1, 3)         # (B, T, K, D_out)
-        
-        return x
+
+        if scene_cut_mask is None or scene_cut_mask.numel() == 0:
+            return self._forward_contiguous(spatial_descriptors)
+
+        cuts = scene_cut_mask.to(
+            device=spatial_descriptors.device, dtype=torch.bool,
+        )
+        if cuts.dim() == 1:
+            cuts = cuts.unsqueeze(0).expand(B, -1)
+        cuts = cuts[:, : max(T - 1, 0)]
+        if not bool(cuts.any()):
+            return self._forward_contiguous(spatial_descriptors)
+
+        batch_outputs = []
+        for b in range(B):
+            boundaries = [0]
+            boundaries.extend(
+                (torch.where(cuts[b])[0] + 1).detach().cpu().tolist()
+            )
+            boundaries.append(T)
+            shot_outputs = [
+                self._forward_contiguous(
+                    spatial_descriptors[b:b + 1, start:end],
+                )
+                for start, end in zip(boundaries[:-1], boundaries[1:])
+                if end > start
+            ]
+            batch_outputs.append(torch.cat(shot_outputs, dim=1))
+        return torch.cat(batch_outputs, dim=0)
 
 
 class TrajPredHead(nn.Module):
