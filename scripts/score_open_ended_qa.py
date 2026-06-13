@@ -100,28 +100,30 @@ def parse_response(text: str) -> Optional[Dict]:
         import ast
         parsed = ast.literal_eval(text)
         if isinstance(parsed, dict) and "pred" in parsed and "score" in parsed:
-            return {
-                "pred": str(parsed["pred"]).strip().lower(),
-                "score": int(parsed["score"]),
-            }
-    except (ValueError, SyntaxError):
+            pred = str(parsed["pred"]).strip().lower()
+            score = int(parsed["score"])
+            if pred in {"yes", "no"} and 0 <= score <= 5:
+                return {"pred": pred, "score": score}
+    except (ValueError, SyntaxError, TypeError, OverflowError):
         pass
     # Try JSON parse (double quotes).
     try:
         parsed = json.loads(text)
         if "pred" in parsed and "score" in parsed:
-            return {
-                "pred": str(parsed["pred"]).strip().lower(),
-                "score": int(parsed["score"]),
-            }
-    except (ValueError, TypeError):
+            pred = str(parsed["pred"]).strip().lower()
+            score = int(parsed["score"])
+            if pred in {"yes", "no"} and 0 <= score <= 5:
+                return {"pred": pred, "score": score}
+    except (ValueError, TypeError, OverflowError, json.JSONDecodeError):
         pass
     # Last resort: regex
     import re
     pred_m = re.search(r"['\"]pred['\"]\s*:\s*['\"](yes|no)['\"]", text, re.I)
     score_m = re.search(r"['\"]score['\"]\s*:\s*(\d)", text)
     if pred_m and score_m:
-        return {"pred": pred_m.group(1).lower(), "score": int(score_m.group(1))}
+        score = int(score_m.group(1))
+        if 0 <= score <= 5:
+            return {"pred": pred_m.group(1).lower(), "score": score}
     return None
 
 
@@ -218,6 +220,7 @@ def main():
                 samples.append(json.loads(line))
     if args.max_samples:
         samples = samples[:args.max_samples]
+    expected_ids = {str(s.get("question_id")) for s in samples}
     logging.info(f"Loaded {len(samples)} samples from {in_path}")
 
     # ---- Resume support ----
@@ -228,10 +231,10 @@ def main():
                 if line.strip():
                     d = json.loads(line)
                     if d.get("judge_pred") is not None:
-                        done_ids.add(d["question_id"])
+                        done_ids.add(str(d["question_id"]))
         logging.info(f"Resuming — skipping {len(done_ids)} already-judged samples")
         samples = [s for s in samples
-                   if s.get("question_id") not in done_ids]
+                   if str(s.get("question_id")) not in done_ids]
 
     # ---- Run parallel scoring ----
     write_mode = "a" if args.resume else "w"
@@ -253,11 +256,33 @@ def main():
 
     # ---- Aggregate ----
     # Re-read full output (including resumed) for true summary
-    all_results = []
+    all_results_raw = []
     with open(out_path) as f:
         for line in f:
             if line.strip():
-                all_results.append(json.loads(line))
+                all_results_raw.append(json.loads(line))
+
+    # Resume can legitimately append a successful retry after an older failed
+    # row. Summarize the latest row per question_id so failures/duplicates do
+    # not count twice.
+    by_qid = {}
+    for row in all_results_raw:
+        qid = str(row.get("question_id"))
+        if not args.resume and qid in by_qid:
+            raise RuntimeError(f"Duplicate question_id in score output: {qid}")
+        by_qid[qid] = row
+    all_results = list(by_qid.values())
+
+    missing = expected_ids - set(by_qid)
+    extra = set(by_qid) - expected_ids
+    if missing:
+        raise RuntimeError(
+            f"Score output is missing {len(missing)} expected samples."
+        )
+    if extra:
+        raise RuntimeError(
+            f"Score output contains {len(extra)} samples not present in the input."
+        )
 
     n_total = len(all_results)
     n_valid = sum(1 for r in all_results if r.get("judge_pred") is not None)
@@ -274,7 +299,10 @@ def main():
         if r.get("judge_pred") is None:
             continue
         # Pull answer_type from nested structure if present
-        tt = r.get("answer_type") or r.get("type") or "all"
+        tt = r.get("answer_type")
+        if tt is None:
+            tt = r.get("type")
+        tt = "all" if tt is None else str(tt)
         d = per_type.setdefault(tt, {"yes": 0, "total": 0, "scores": []})
         d["total"] += 1
         if r["judge_pred"] == "yes":

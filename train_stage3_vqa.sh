@@ -23,6 +23,7 @@ mkdir -p "$TMPDIR"
 
 python scripts/train_stage3_vqa.py \
     --config configs/stage3_vqa.yaml \
+    --stage2_config configs/stage2_real_video.yaml \
     --stage2_checkpoint outputs/stage2_real/checkpoints/best.ckpt \
     --output_dir ./outputs/stage3_pooledid \
     --devices 2 \

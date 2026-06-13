@@ -478,8 +478,16 @@ class Stage2UnifiedModule(pl.LightningModule):
                 vision_features = vision_features.detach()
 
             # Recompute the same pipeline as training to get persistent state
-            observation = self.obs_extractor(attention_normalized, vision_features)
-            traj = self.trajectory_encoder(observation)  # (B, T, K, D)
+            scene_cut_mask = outputs.get("scene_cut_mask")
+            observation = self.obs_extractor(
+                attention_normalized,
+                vision_features,
+                scene_cut_mask=scene_cut_mask,
+            )
+            traj = self.trajectory_encoder(
+                observation,
+                scene_cut_mask=scene_cut_mask,
+            )  # (B, T, K, D)
 
             # Get persistent state after memory (if enabled)
             if self.enable_presence and self.enable_memory:
@@ -583,6 +591,14 @@ class Stage2UnifiedModule(pl.LightningModule):
         slots = outputs['slots']
         attention = outputs['attention']
         total_loss = torch.tensor(0.0, device=device)
+        scene_cut_mask = outputs.get(
+            'scene_cut_mask', batch.get('scene_cut_mask'),
+        )
+        contrast_pair_mask = None
+        if scene_cut_mask is not None:
+            contrast_pair_mask = ~scene_cut_mask.to(
+                device=device, dtype=torch.bool,
+            )
 
         log_kw = {"sync_dist": True, "on_epoch": True}
         if prefix == "train":
@@ -592,7 +608,10 @@ class Stage2UnifiedModule(pl.LightningModule):
         # When SA is frozen, slots have requires_grad=False → loss has no gradient.
         # We still compute and log it for monitoring, but skip adding to total_loss
         # to avoid Lightning complaining about backward on a non-grad scalar.
-        contrast_out = self.contrast_loss_fn(slots)
+        contrast_out = self.contrast_loss_fn(
+            slots,
+            mask=contrast_pair_mask,
+        )
         if not getattr(self, "_sa_frozen", False):
             total_loss = total_loss + self.contrast_weight * contrast_out['loss']
         self.log(f"{prefix}/loss_contrast", contrast_out['loss'], **log_kw)
@@ -627,16 +646,18 @@ class Stage2UnifiedModule(pl.LightningModule):
         # outputs) or, as a fallback, taken straight from the batch. Drives both
         # the L_traj_pred cross-cut masking and the memory bank's appearance-
         # dominant re-ID at shot boundaries.
-        scene_cut_mask = outputs.get('scene_cut_mask', batch.get('scene_cut_mask'))
-
         # Step 1: Extract observation
         observation = self.obs_extractor(
             attn_detached, vision_features,
             attention_slot_normalized=attn_slot_norm_detached,
+            scene_cut_mask=scene_cut_mask,
         )  # (B, T, K, D_o)
 
         # Step 2: State transition
-        traj = self.trajectory_encoder(observation)  # (B, T, K, 64)
+        traj = self.trajectory_encoder(
+            observation,
+            scene_cut_mask=scene_cut_mask,
+        )  # (B, T, K, 64)
 
         # Step 3: L_traj_pred with reliability weighting
         spatial_stats = self.obs_extractor.get_spatial_stats(observation)
@@ -981,6 +1002,8 @@ def parse_args():
     parser.add_argument("--config", type=str, required=True)
     parser.add_argument("--data_config", type=str, default=None, help="MOVi data config (not needed for real video)")
     parser.add_argument("--data_dir", type=str, default="./dataset")
+    parser.add_argument("--video_dir", type=str, default=None,
+                        help="Override cfg.data.video_dir for real-video training")
     parser.add_argument("--output_dir", type=str, default="./outputs/stage2")
     parser.add_argument("--devices", type=int, default=1)
     parser.add_argument("--accelerator", type=str, default="auto")
@@ -1021,7 +1044,7 @@ def main():
         data_cfg = cfg.get("data", {})
         scene_cfg = data_cfg.get("scene_cut", {})
         data_module = VideoChatGPTDataModule(
-            video_dir=data_cfg.get("video_dir", ""),
+            video_dir=args.video_dir or data_cfg.get("video_dir", ""),
             num_frames=data_cfg.get("num_frames", 100),
             image_size=data_cfg.get("image_size", 384),
             batch_size=data_cfg.get("batch_size", 2),
@@ -1051,7 +1074,14 @@ def main():
 
     # Load checkpoint
     trainer_ckpt_path = None
-    if args.load_from and os.path.exists(args.load_from):
+    if getattr(module, "_sa_frozen", False) and not args.load_from and not args.resume_from:
+        raise ValueError(
+            "Stage 2 freezes the Stage-1 backbone, so --load_from must point to "
+            "a trained Stage-1 checkpoint (or use --resume_from for a Stage-2 run)."
+        )
+    if args.load_from and not os.path.exists(args.load_from):
+        raise FileNotFoundError(f"Stage-1 checkpoint not found: {args.load_from}")
+    if args.load_from:
         if rank == 0:
             logging.info(f"Loading weights from: {args.load_from}")
         ckpt = torch.load(args.load_from, map_location='cpu')

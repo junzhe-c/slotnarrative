@@ -388,13 +388,23 @@ class Stage3VQAModule(pl.LightningModule):
 
     def __init__(self, cfg: Config, stage2_config: Dict):
         super().__init__()
-        self.save_hyperparameters(cfg.to_dict())
+        self.stage2_config = {
+            key: stage2_config.get(key, {})
+            for key in (
+                "model", "observation", "trajectory_encoder",
+                "presence", "memory",
+            )
+        }
+        self.save_hyperparameters({
+            **cfg.to_dict(),
+            "_stage2_config": self.stage2_config,
+        })
         self.cfg = cfg
 
         # ---- Build visual encoder + projector ----
         projector_cfg = cfg.get("projector", {})
         self.vqa_model = SlotNarrativeVQAModel(
-            stage2_config=stage2_config,
+            stage2_config=self.stage2_config,
             projector_config=projector_cfg,
         )
 
@@ -1205,12 +1215,21 @@ def main():
         stage2_cfg = load_config(args.stage2_config)
         stage2_config = stage2_cfg.to_dict()
     else:
+        logging.warning(
+            "--stage2_config was not provided; Stage-3 will rebuild the frozen "
+            "Stage-2 runtime from the Stage-3 yaml. Pass the exact Stage-2 yaml "
+            "to avoid memory/re-ID configuration drift."
+        )
         stage2_config = cfg.to_dict()
 
     # Build module
     module = Stage3VQAModule(cfg, stage2_config)
 
     # Load Stage 2 visual encoder weights
+    if not os.path.exists(args.stage2_checkpoint):
+        raise FileNotFoundError(
+            f"Stage-2 checkpoint not found: {args.stage2_checkpoint}"
+        )
     if os.path.exists(args.stage2_checkpoint):
         if rank == 0:
             logging.info(f"Loading Stage 2 weights from: {args.stage2_checkpoint}")
@@ -1237,6 +1256,26 @@ def main():
 
         missing, unexpected = module.load_state_dict(mapped, strict=False)
 
+        critical_prefixes = [
+            "vqa_model.visual_encoder.",
+            "vqa_model.trajectory_encoder.",
+            "vqa_model.presence_estimator.",
+            "vqa_model.attn_stats.",
+            "vqa_model.memory.",
+        ]
+        critical_failures = []
+        critical_status = []
+        for pref in critical_prefixes:
+            n_loaded = sum(1 for k in mapped if k.startswith(pref))
+            n_module = sum(
+                1 for n, _ in module.named_parameters() if n.startswith(pref)
+            )
+            if n_module == 0:
+                continue
+            critical_status.append((pref, n_loaded, n_module))
+            if n_loaded == 0:
+                critical_failures.append(pref)
+
         if rank == 0:
             logging.info(f"  Mapped {len(mapped)} keys from Stage 2 checkpoint")
             logging.info(f"  Missing: {len(missing)} keys (projector + LLM expected)")
@@ -1246,22 +1285,9 @@ def main():
             # received their weights from the checkpoint. If a module is
             # entirely missing here, it stays randomly initialized and the
             # whole Stage-2 pipeline silently produces garbage.
-            critical_prefixes = [
-                "vqa_model.visual_encoder.",
-                "vqa_model.trajectory_encoder.",
-                "vqa_model.presence_estimator.",
-                "vqa_model.attn_stats.",
-                "vqa_model.memory.",
-            ]
-            for pref in critical_prefixes:
-                n_loaded = sum(1 for k in mapped if k.startswith(pref))
-                n_module = sum(
-                    1 for n, _ in module.named_parameters() if n.startswith(pref)
-                )
-                if n_module == 0:
-                    continue  # module not present in this stage2_config
+            for pref, n_loaded, n_module in critical_status:
                 if n_loaded == 0:
-                    logging.warning(
+                    logging.error(
                         f"  !! NO WEIGHTS loaded for {pref}* "
                         f"({n_module} params will remain RANDOMLY INITIALIZED). "
                         f"Check your Stage-2 ckpt key prefixes."
@@ -1271,6 +1297,11 @@ def main():
                         f"  OK: {pref}* loaded {n_loaded} keys "
                         f"(module has {n_module} params)"
                     )
+        if critical_failures:
+            raise RuntimeError(
+                "Stage-2 checkpoint is missing critical modules: "
+                + ", ".join(critical_failures)
+            )
 
     # Build data
     data_cfg = cfg.get("data", {})

@@ -94,6 +94,8 @@ class SlotNarrativeVQAModel(nn.Module):
                     reid_threshold=mem_cfg.get("reid_threshold", 0.3),
                     visibility_threshold=mem_cfg.get("visibility_threshold", 0.5),
                     position_sigma=mem_cfg.get("position_sigma", 0.1),
+                    w_identity_cut=mem_cfg.get("w_identity_cut", 0.5),
+                    w_patch_cut=mem_cfg.get("w_patch_cut", 0.5),
                 )
 
         self._freeze_visual_encoder()
@@ -280,8 +282,12 @@ class SlotNarrativeVQAModel(nn.Module):
         observations = self.obs_extractor(
             attn_det, vision_features,
             attention_slot_normalized=attn_sc_det,
+            scene_cut_mask=scene_cut_mask,
         )
-        states = self.trajectory_encoder(observations)
+        states = self.trajectory_encoder(
+            observations,
+            scene_cut_mask=scene_cut_mask,
+        )
 
         K = slots.shape[2]
         p_exist = None
@@ -306,7 +312,8 @@ class SlotNarrativeVQAModel(nn.Module):
                     centroids = self.obs_extractor.get_centroids(observations)
                     mem_out = self.memory(
                         states=states, slots=slots, p_visible=p_visible,
-                        centroids=centroids, observations=observations,
+                        p_exist=p_exist, centroids=centroids,
+                        observations=observations,
                         attention=attn_det, vision_features=vision_features,
                         scene_cut_mask=scene_cut_mask,
                     )

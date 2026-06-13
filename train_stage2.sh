@@ -11,7 +11,6 @@
 #   ./train_stage2.sh --resume_from ckpt.ckpt              # 恢复训练
 #   ./train_stage2.sh --fast_dev_run                       # 快速调试
 #   ./train_stage2.sh --strategy deepspeed_stage_2_offload # 使用 DeepSpeed 节省显存
-#   ./train_stage2.sh --gradient_checkpointing             # 启用梯度检查点节省显存
 #
 # Memory Optimization Strategies:
 #   auto                      - 默认策略
@@ -20,7 +19,6 @@
 #   deepspeed_stage_2_offload - ZeRO Stage 2 + CPU Offload (推荐)
 #   deepspeed_stage_3         - ZeRO Stage 3 (参数分片)
 #   deepspeed_stage_3_offload - ZeRO Stage 3 + CPU Offload (最省显存)
-#   --gradient_checkpointing  - 重计算中间激活，节省显存但增加计算时间
 #
 # Environment Variables:
 #   CUDA_VISIBLE_DEVICES: GPU 设备 (default: "0")
@@ -41,7 +39,7 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-"0,1"}
 DEVICES=${DEVICES:-2}
 
 # Paths
-CONFIG=${CONFIG:-"configs/stage2_video_chatgpt.yaml"}
+CONFIG=${CONFIG:-"configs/stage2_real_video.yaml"}
 VIDEO_DIR=${VIDEO_DIR:-"ActivityNet_Train_Videos_Video-ChatGPT/activitynet_videos"}
 OUTPUT_DIR=${OUTPUT_DIR:-"outputs/stage2"}
 STAGE1_CKPT=${STAGE1_CKPT:-""}
@@ -50,7 +48,6 @@ STAGE1_CKPT=${STAGE1_CKPT:-""}
 PRECISION=${PRECISION:-"16-mixed"}
 SEED=${SEED:-42}
 STRATEGY=${STRATEGY:-"auto"}  # auto, ddp, deepspeed_stage_2, deepspeed_stage_2_offload, deepspeed_stage_3_offload
-GRADIENT_CHECKPOINTING=${GRADIENT_CHECKPOINTING:-false}
 
 # =============================================================================
 # Parse Arguments
@@ -99,10 +96,6 @@ while [[ $# -gt 0 ]]; do
             STRATEGY="$2"
             shift 2
             ;;
-        --gradient_checkpointing)
-            GRADIENT_CHECKPOINTING=true
-            shift
-            ;;
         --fast_dev_run)
             EXTRA_ARGS="$EXTRA_ARGS --fast_dev_run"
             shift
@@ -114,9 +107,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Add pretrain_from if specified
+# Add Stage-1 initialization checkpoint if specified.
 if [[ -n "$STAGE1_CKPT" ]]; then
-    EXTRA_ARGS="$EXTRA_ARGS --pretrain_from $STAGE1_CKPT"
+    EXTRA_ARGS="$EXTRA_ARGS --load_from $STAGE1_CKPT"
+elif [[ "$EXTRA_ARGS" != *"--resume_from"* ]]; then
+    echo "ERROR: Stage 2 freezes its visual backbone." >&2
+    echo "Set STAGE1_CKPT or pass --pretrain_from <stage1.ckpt>." >&2
+    exit 1
 fi
 
 # =============================================================================
@@ -182,10 +179,8 @@ CMD="python scripts/train_stage2.py \
     --strategy $STRATEGY \
     --seed $SEED"
 
-# Add gradient checkpointing if enabled
-if [[ "$GRADIENT_CHECKPOINTING" == "true" ]]; then
-    CMD="$CMD --gradient_checkpointing"
-fi
+# Stage 2 does not expose gradient checkpointing; the frozen visual backbone
+# already skips backward activation storage.
 
 # Add extra args
 CMD="$CMD $EXTRA_ARGS"

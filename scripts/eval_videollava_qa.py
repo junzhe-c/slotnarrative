@@ -171,9 +171,10 @@ def load_activitynet_qa(qa_file: str) -> List[Dict]:
                 for a_ex in a_raw:
                     qid = a_ex.get("question_id") or a_ex.get("qid")
                     if qid is not None:
-                        paired_answers[str(qid)] = str(
-                            a_ex.get("answer") or a_ex.get("a", "")
-                        )
+                        paired_answers[str(qid)] = {
+                            "answer": str(a_ex.get("answer") or a_ex.get("a", "")),
+                            "type": a_ex.get("type", a_ex.get("answer_type")),
+                        }
                 break
         if not paired_answers:
             logging.warning(
@@ -189,12 +190,17 @@ def load_activitynet_qa(qa_file: str) -> List[Dict]:
         if vn is None:
             raise ValueError(f"Sample {i}: no video identifier. Keys: {list(ex.keys())}")
         qid = str(ex.get("question_id") or ex.get("qid") or i)
-        ans = ex.get("answer") or ex.get("a") or paired_answers.get(qid, "")
+        paired = paired_answers.get(qid, {})
+        ans = ex.get("answer") or ex.get("a") or paired.get("answer", "")
+        answer_type = ex.get(
+            "type", ex.get("answer_type", paired.get("type")),
+        )
         out.append({
             "id": qid,
             "video_name": str(vn),
             "question": ex.get("question") or ex.get("q", ""),
             "gt_answer": str(ans),
+            "answer_type": answer_type,
         })
     return out
 
@@ -334,13 +340,46 @@ def _load_stage2_weights(module: Stage3VQAModule, checkpoint_path: str) -> None:
         for m in stage2_missing:
             logging.info(f"    {m}")
     logging.info(f"  Unexpected: {len(unexpected)}")
+    critical_prefixes = (
+        "vqa_model.visual_encoder.",
+        "vqa_model.trajectory_encoder.",
+        "vqa_model.presence_estimator.",
+    )
+    failures = []
+    for prefix in critical_prefixes:
+        expected = any(
+            name.startswith(prefix) for name, _ in module.named_parameters()
+        )
+        loaded = any(key.startswith(prefix) for key in renamed)
+        if expected and not loaded:
+            failures.append(prefix)
+    if failures:
+        raise RuntimeError(
+            "Stage-2 checkpoint did not load critical modules: "
+            + ", ".join(failures)
+        )
 
 
-def _load_stage3_weights(module: Stage3VQAModule, checkpoint_path: str) -> None:
+def _load_stage3_weights(
+    module: Stage3VQAModule,
+    checkpoint_path: str,
+    allow_missing_visual: bool = False,
+) -> None:
     """Load full Stage-3 module (encoder + projector + LoRA)."""
     logging.info(f"Loading Stage-3 checkpoint: {checkpoint_path}")
     s3_ckpt = torch.load(checkpoint_path, map_location="cpu")
     s3_sd = s3_ckpt.get("state_dict", s3_ckpt)
+    saved_stage2_cfg = s3_ckpt.get("hyper_parameters", {}).get(
+        "_stage2_config",
+    )
+    if (
+        saved_stage2_cfg is not None
+        and saved_stage2_cfg != module.stage2_config
+    ):
+        raise RuntimeError(
+            "The Stage-3 checkpoint was trained with a different Stage-2 "
+            "runtime config. Pass the matching yaml via --stage2_config."
+        )
     missing, unexpected = module.load_state_dict(s3_sd, strict=False)
     logging.info(f"  Stage-3 missing: {len(missing)}, unexpected: {len(unexpected)}")
 
@@ -351,17 +390,25 @@ def _load_stage3_weights(module: Stage3VQAModule, checkpoint_path: str) -> None:
         f"  Stage-3 ckpt: {n_vis} visual_encoder keys, "
         f"{n_proj} projector keys, {n_lora} LoRA keys"
     )
-    if n_vis == 0:
-        logging.warning(
-            "  !! No visual_encoder weights in Stage-3 ckpt — "
-            "encoder will stay randomly initialized unless --stage2_checkpoint is set."
+    if n_vis == 0 and not allow_missing_visual:
+        raise RuntimeError(
+            "Stage-3 checkpoint contains no visual_encoder weights and no "
+            "--stage2_checkpoint was provided."
         )
     if n_proj == 0:
-        logging.warning("  !! No projector weights in Stage-3 ckpt — eval will use random projector!")
-    if n_lora == 0:
-        logging.warning(
-            "  !! No LoRA weights in Stage-3 ckpt — "
-            "eval will use base Qwen2 without instruction tuning!"
+        raise RuntimeError(
+            "Stage-3 checkpoint contains no projector weights; refusing random-projector eval."
+        )
+    expects_lora = any("lora_" in name.lower() for name, _ in module.named_parameters())
+    if expects_lora and n_lora == 0:
+        raise RuntimeError(
+            "The configured model expects LoRA weights, but the Stage-3 "
+            "checkpoint contains none."
+        )
+    missing_projector = [m for m in missing if "projector." in m]
+    if missing_projector:
+        raise RuntimeError(
+            f"Stage-3 checkpoint is missing {len(missing_projector)} projector keys."
         )
 
 
@@ -380,6 +427,11 @@ def main():
                              "Optional if --stage3_checkpoint is set (Stage-3 "
                              "Lightning ckpt already embeds the encoder). "
                              "Required for pipeline-only tests without Stage-3.")
+    parser.add_argument(
+        "--stage2_config",
+        default=None,
+        help="Exact Stage-2 config used to build the frozen visual pipeline.",
+    )
     parser.add_argument("--dataset", required=True,
                         choices=list(LOADERS.keys()))
     parser.add_argument("--qa_file", required=True, help="QA JSON file")
@@ -486,13 +538,23 @@ def main():
     # ---- Build model ----
     logging.info(f"Loading config: {args.config}")
     cfg = load_config(args.config)
+    stage2_source_cfg = load_config(args.stage2_config) if args.stage2_config else cfg
     stage2_cfg = {
-        k: cfg.get(k) for k in
+        k: stage2_source_cfg.get(k) for k in
         ["model", "observation", "trajectory_encoder", "presence", "memory"]
     }
 
     logging.info(f"Instantiating Stage3VQAModule")
     module = Stage3VQAModule(cfg, stage2_config=stage2_cfg)
+
+    scene_cfg = stage2_source_cfg.get("data", {}).get("scene_cut", {})
+    scene_cut_kwargs = {
+        "enabled": scene_cfg.get("enable", True),
+        "method": scene_cfg.get("method", "hsv_bhattacharyya"),
+        "threshold": scene_cfg.get("threshold", 0.35),
+        "h_bins": scene_cfg.get("h_bins", 50),
+        "s_bins": scene_cfg.get("s_bins", 60),
+    }
 
     # ---- Load checkpoints ----
     # Stage-3 Lightning ckpt is a full module snapshot (encoder was loaded from
@@ -500,7 +562,11 @@ def main():
     if args.stage2_checkpoint:
         _load_stage2_weights(module, args.stage2_checkpoint)
     if args.stage3_checkpoint:
-        _load_stage3_weights(module, args.stage3_checkpoint)
+        _load_stage3_weights(
+            module,
+            args.stage3_checkpoint,
+            allow_missing_visual=bool(args.stage2_checkpoint),
+        )
     elif args.stage2_checkpoint:
         logging.warning(
             "  No --stage3_checkpoint provided. Projector and LoRA will be RANDOMLY INITIALIZED. "
@@ -523,6 +589,7 @@ def main():
                 "question": ex["question"],
                 "gt_answer": ex["gt_answer"],
                 "pred_answer": pred,
+                "answer_type": ex.get("answer_type"),
             }) + "\n")
         fout.flush()
 
@@ -540,8 +607,8 @@ def main():
             # Scene-cut mask on raw uint8 frames, same detector/threshold as
             # training, so the frozen pipeline behaves identically at eval.
             cut_np, _ = compute_scene_cut_mask(
-                frames_np, enabled=True, method="hsv_bhattacharyya",
-                threshold=0.35, h_bins=50, s_bins=60,
+                frames_np,
+                **scene_cut_kwargs,
             )
             cut_list.append(torch.from_numpy(cut_np).bool())
             frame_list.append(
@@ -562,6 +629,28 @@ def main():
         _write_predictions(fout, batch_items, preds)
         return 0
 
+    def _run_with_fallback(fout, batch_items: List[Dict]) -> int:
+        """Run a batch, recursively isolating a bad sample instead of dropping all."""
+        try:
+            return _run_batch(fout, batch_items)
+        except Exception as e:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if len(batch_items) == 1:
+                logging.warning(
+                    f"Sample {batch_items[0]['id']} failed and was skipped: {e}"
+                )
+                return 1
+            mid = len(batch_items) // 2
+            logging.warning(
+                f"Batch {[item['id'] for item in batch_items]} failed; "
+                f"retrying as smaller batches: {e}"
+            )
+            return (
+                _run_with_fallback(fout, batch_items[:mid])
+                + _run_with_fallback(fout, batch_items[mid:])
+            )
+
     pending: List[Dict] = []
     pbar = tqdm(total=len(samples), desc=f"eval-{args.dataset}")
     # Append to this shard's file if it already has content.
@@ -581,25 +670,13 @@ def main():
             if len(pending) < args.batch_size:
                 continue
 
-            try:
-                skipped_error += _run_batch(fout, pending)
-            except Exception as e:
-                ids = [item["id"] for item in pending]
-                logging.warning(f"Batch {ids} failed: {e}")
-                skipped_error += len(pending)
-            finally:
-                pbar.update(len(pending))
-                pending = []
+            skipped_error += _run_with_fallback(fout, pending)
+            pbar.update(len(pending))
+            pending = []
 
         if pending:
-            try:
-                skipped_error += _run_batch(fout, pending)
-            except Exception as e:
-                ids = [item["id"] for item in pending]
-                logging.warning(f"Batch {ids} failed: {e}")
-                skipped_error += len(pending)
-            finally:
-                pbar.update(len(pending))
+            skipped_error += _run_with_fallback(fout, pending)
+            pbar.update(len(pending))
 
     pbar.close()
 

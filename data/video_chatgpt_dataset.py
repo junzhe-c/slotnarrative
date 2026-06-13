@@ -136,7 +136,13 @@ def load_video_decord(
     
     # Padding if needed
     if actual_num_frames < num_frames:
-        padding = np.zeros((num_frames - actual_num_frames, image_size, image_size, 3), dtype=np.uint8)
+        # Repeat the final real frame. Black padding creates an artificial hard
+        # cut and teaches presence/trajectory modules about decoder artifacts.
+        padding = np.repeat(
+            frames[-1:],
+            num_frames - actual_num_frames,
+            axis=0,
+        )
         frames = np.concatenate([frames, padding], axis=0)
     
     return frames
@@ -169,8 +175,13 @@ def load_video_cv2(
             frame = cv2.resize(frame, (image_size, image_size))
             frames.append(frame)
         else:
-            # 如果读取失败，用黑帧填充
-            frames.append(np.zeros((image_size, image_size, 3), dtype=np.uint8))
+            # Preserve temporal continuity when one seek/decode fails.
+            fallback = (
+                frames[-1].copy()
+                if frames
+                else np.zeros((image_size, image_size, 3), dtype=np.uint8)
+            )
+            frames.append(fallback)
     
     cap.release()
     
@@ -178,7 +189,7 @@ def load_video_cv2(
     
     # Padding if needed
     if len(frames) < num_frames:
-        padding = np.zeros((num_frames - len(frames), image_size, image_size, 3), dtype=np.uint8)
+        padding = np.repeat(frames[-1:], num_frames - len(frames), axis=0)
         frames = np.concatenate([frames, padding], axis=0)
     
     return frames
@@ -276,6 +287,7 @@ def _compute_chunk_indices(
     total_frames: int,
     video_size: int,
     chunk_size: int,
+    random_offset: bool = True,
 ) -> List[int]:
     """Return the absolute frame indices for one randomly-placed contiguous chunk.
 
@@ -297,7 +309,14 @@ def _compute_chunk_indices(
     full_indices = get_seq_frames(total_frames, effective_video_size)
 
     max_offset = effective_video_size - effective_chunk_size
-    offset = random.randint(0, max_offset) if max_offset > 0 else 0
+    if max_offset <= 0:
+        offset = 0
+    elif random_offset:
+        offset = random.randint(0, max_offset)
+    else:
+        # Validation must be repeatable so val/loss selects checkpoints from
+        # the same temporal evidence on every validation run.
+        offset = max_offset // 2
 
     chosen = full_indices[offset : offset + effective_chunk_size]
     # Pad to requested chunk_size with the last frame (rare short-video case)
@@ -311,6 +330,7 @@ def load_video_chunk_decord(
     video_size: int = 100,
     chunk_size: int = 4,
     image_size: int = 384,
+    random_offset: bool = True,
 ) -> np.ndarray:
     """Load only a random contiguous chunk_size sub-sample via decord.
 
@@ -318,7 +338,9 @@ def load_video_chunk_decord(
     """
     vr = VideoReader(video_path, ctx=cpu(0))
     total_frames = len(vr)
-    indices = _compute_chunk_indices(total_frames, video_size, chunk_size)
+    indices = _compute_chunk_indices(
+        total_frames, video_size, chunk_size, random_offset=random_offset,
+    )
 
     frames = vr.get_batch(indices).asnumpy()  # (chunk_size, H, W, 3)
 
@@ -340,6 +362,7 @@ def load_video_chunk_cv2(
     video_size: int = 100,
     chunk_size: int = 4,
     image_size: int = 384,
+    random_offset: bool = True,
 ) -> np.ndarray:
     """cv2 fallback for chunked loading."""
     cap = cv2.VideoCapture(video_path)
@@ -348,7 +371,9 @@ def load_video_chunk_cv2(
         cap.release()
         raise ValueError(f"Cannot read video: {video_path}")
 
-    indices = _compute_chunk_indices(total_frames, video_size, chunk_size)
+    indices = _compute_chunk_indices(
+        total_frames, video_size, chunk_size, random_offset=random_offset,
+    )
 
     frames = []
     for idx in indices:
@@ -369,12 +394,19 @@ def load_video_chunk(
     video_size: int = 100,
     chunk_size: int = 4,
     image_size: int = 384,
+    random_offset: bool = True,
 ) -> np.ndarray:
     """Load a random contiguous chunk; auto-pick decord/cv2 backend."""
     if USE_DECORD:
-        return load_video_chunk_decord(video_path, video_size, chunk_size, image_size)
+        return load_video_chunk_decord(
+            video_path, video_size, chunk_size, image_size,
+            random_offset=random_offset,
+        )
     else:
-        return load_video_chunk_cv2(video_path, video_size, chunk_size, image_size)
+        return load_video_chunk_cv2(
+            video_path, video_size, chunk_size, image_size,
+            random_offset=random_offset,
+        )
 
 
 class VideoChatGPTDataset(Dataset):
@@ -414,6 +446,7 @@ class VideoChatGPTDataset(Dataset):
         normalize_type: str = 'siglip',
         horizontal_flip: bool = False,
         chunk_size: Optional[int] = None,
+        random_chunk: bool = True,
         scene_cut_enabled: bool = False,
         scene_cut_method: str = "hsv_bhattacharyya",
         scene_cut_threshold: float = 0.35,
@@ -434,6 +467,7 @@ class VideoChatGPTDataset(Dataset):
         self.normalize_type = normalize_type
         self.horizontal_flip = horizontal_flip
         self.chunk_size = chunk_size
+        self.random_chunk = bool(random_chunk)
         self.scene_cut_enabled = scene_cut_enabled
         self.scene_cut_method = scene_cut_method
         self.scene_cut_threshold = float(scene_cut_threshold)
@@ -534,8 +568,6 @@ class VideoChatGPTDataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         # 尝试加载，失败则 retry 其他视频（最多 3 次）
         max_retries = 3
-        # Output T axis: chunk_size if chunked, else num_frames
-        out_T = self.chunk_size if self.chunk_size is not None else self.num_frames
 
         for attempt in range(max_retries + 1):
             try_idx = idx if attempt == 0 else random.randint(0, len(self.video_paths) - 1)
@@ -560,6 +592,7 @@ class VideoChatGPTDataset(Dataset):
                             video_size=self.num_frames,
                             chunk_size=self.chunk_size,
                             image_size=self.image_size,
+                            random_offset=self.random_chunk,
                         )
                         cand_mask, cand_score = compute_scene_cut_mask(
                             cand_frames,
@@ -632,16 +665,12 @@ class VideoChatGPTDataset(Dataset):
                 else:
                     logging.error(
                         f"Failed to load video after {max_retries} retries. "
-                        f"Last error: {e}. Returning zero tensor."
+                        f"Last error: {e}."
                     )
-                    frames = torch.zeros(out_T, 3, self.image_size, self.image_size)
-                    return {
-                        'video': frames,
-                        'video_path': video_path,
-                        'video_id': Path(video_path).stem,
-                        'scene_cut_mask': torch.zeros(max(out_T - 1, 0), dtype=torch.bool),
-                        'scene_cut_score': torch.zeros(max(out_T - 1, 0), dtype=torch.float32),
-                    }
+                    raise RuntimeError(
+                        f"Unable to decode a valid training video after "
+                        f"{max_retries + 1} attempts"
+                    ) from e
 
 
 class VideoChatGPTDataModule(pl.LightningDataModule):
@@ -751,6 +780,10 @@ class VideoChatGPTDataModule(pl.LightningDataModule):
         self.val_dataset.video_paths = [all_paths[i] for i in val_indices.indices]
         self.val_dataset.horizontal_flip = False
         self.val_dataset.spatial_aug_enable = False  # 验证集不做空间增强
+        self.val_dataset.random_chunk = False
+        # Retrying the same deterministic center chunk cannot find a different
+        # shot, so disable same-shot resampling for validation.
+        self.val_dataset.scene_cut_prefer_same_shot_chunks = False
 
         logging.info(
             f"Train size: {len(self.train_dataset)}, Val size: {len(self.val_dataset)}, "
