@@ -117,11 +117,16 @@ projector:
   w_state_change: 0.5
 
   # ---- Identity / appearance source (Plan A) ----
-  # Probe verdict (outputs/probe_slot_content.json): slot vectors are
-  # channel-dominated — appearance is linearly decodable (R²=0.48) but
-  # invisible to cosine (B−C=0.03). Identity prototypes therefore aggregate
-  # the attention-pooled SigLIP appearance (1152-d) instead of slot vectors,
-  # and segment state tokens carry the pooled appearance too.
+  # Anisotropy-robust probe (scripts/probe_slot_content.py, centered B−C):
+  # the slot vector DOES carry instance content — appearance is linearly
+  # decodable (gain≈0.26) and same-instance-cross-slot is clearly above random
+  # AFTER removing the shared per-clip direction (centered B−C≈0.13). But that
+  # content is invisible to RAW cosine (raw B−C≈0.03), which is exactly what the
+  # downstream identity machinery reads. So we sidestep the anisotropy-blind
+  # readout: identity prototypes aggregate the attention-pooled SigLIP
+  # appearance (1152-d) instead of slot vectors, and segment state tokens carry
+  # the pooled appearance too. (L_align/SAM were dropped — the content is
+  # already in the slot; the problem was the cosine readout, not the slot.)
   # Set identity_source: slot + use_state_appearance: false for the legacy
   # ablation arm.
   identity_source: pooled_patch       # pooled_patch | slot
@@ -163,6 +168,9 @@ llm:
 # Data
 # ============================================
 data:
+  # In-domain mix: point this at the output of scripts/build_stage3_data_mix.py
+  # (ActivityNet-QA train + down-weighted VI-100K, yes/no balanced). Falls back
+  # to the VI-100K-only zero-shot file below if you keep train_100k.json.
   train_annotation: "train_100k.json"
   val_annotation: null
   video_dir: "/root/autodl-tmp/ActivityNet_Train_Videos_Video-ChatGPT/activitynet_videos"
