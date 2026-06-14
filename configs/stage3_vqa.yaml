@@ -117,16 +117,33 @@ projector:
   w_state_change: 0.5
 
   # ---- Identity / appearance source (Plan A) ----
-  # Probe verdict (outputs/probe_slot_content.json): slot vectors are
-  # channel-dominated — appearance is linearly decodable (R²=0.48) but
-  # invisible to cosine (B−C=0.03). Identity prototypes therefore aggregate
-  # the attention-pooled SigLIP appearance (1152-d) instead of slot vectors,
-  # and segment state tokens carry the pooled appearance too.
+  # Anisotropy-robust probe (scripts/probe_slot_content.py, centered B−C):
+  # the slot vector DOES carry instance content — appearance is linearly
+  # decodable (gain≈0.26) and same-instance-cross-slot is clearly above random
+  # AFTER removing the shared per-clip direction (centered B−C≈0.13). But that
+  # content is invisible to RAW cosine (raw B−C≈0.03), which is exactly what the
+  # downstream identity machinery reads. So we sidestep the anisotropy-blind
+  # readout: identity prototypes aggregate the attention-pooled SigLIP
+  # appearance (1152-d) instead of slot vectors, and segment state tokens carry
+  # the pooled appearance too. (L_align/SAM were dropped — the content is
+  # already in the slot; the problem was the cosine readout, not the slot.)
   # Set identity_source: slot + use_state_appearance: false for the legacy
   # ablation arm.
   identity_source: pooled_patch       # pooled_patch | slot
   appearance_dim: 1152                # raw SigLIP hidden size
   use_state_appearance: true
+
+  # ---- P0 token-interface fixes (first-principles stage analysis) ----
+  # State features are 92-d geometry + 1152-d appearance; a single norm+MLP lets
+  # appearance (93% of dims) drown the geometry/motion signal that Temporal/
+  # Spatial/Motion need. decouple_state_appearance gives geometry its own
+  # norm+head (summed) so it isn't dimension-drowned.
+  decouple_state_appearance: true
+  # No explicit spatial token today — "where" is only the centroid buried in the
+  # 25-d obs and pooled away. The centroid (obs[...,0:2]) IS computed upstream;
+  # spatial_pos_token embeds the per-segment-mean centroid and adds it to each
+  # state token, exposing object location to the LLM (uses existing info).
+  spatial_pos_token: true
 
   # ---- Fragment filtering (inventory selection) ----
   # Down-weights scattered background slots so they don't enter the object
@@ -163,6 +180,9 @@ llm:
 # Data
 # ============================================
 data:
+  # In-domain mix: point this at the output of scripts/build_stage3_data_mix.py
+  # (ActivityNet-QA train + down-weighted VI-100K, yes/no balanced). Falls back
+  # to the VI-100K-only zero-shot file below if you keep train_100k.json.
   train_annotation: "train_100k.json"
   val_annotation: null
   video_dir: "/root/autodl-tmp/ActivityNet_Train_Videos_Video-ChatGPT/activitynet_videos"
