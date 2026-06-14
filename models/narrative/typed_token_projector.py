@@ -92,6 +92,23 @@ class TypedObjectTokenProjector(nn.Module):
         # segment token also carries "what this object LOOKS like in segment j"
         # (color/texture/semantics), not just geometry statistics.
         use_state_appearance: bool = True,
+        # ---- P0 token-interface fixes (first-principles stage analysis) ----
+        # decouple_state_appearance: the state feature concat is 92-d geometry
+        # (traj+obs+visibility+events) + 1152-d appearance. A single LayerNorm +
+        # MLP lets the 1152-d appearance block (93% of the input) dominate the
+        # normalization statistics and the linear capacity, drowning the
+        # geometry/motion signal that Temporal/Spatial/Motion questions need.
+        # When True, geometry and appearance get SEPARATE LayerNorm + projection
+        # heads, summed into the state token — each gets full capacity and its
+        # own normalization, so geometry is no longer dimension-drowned.
+        decouple_state_appearance: bool = False,
+        # spatial_pos_token: there is no explicit spatial-position token; "where"
+        # only survives as the centroid buried in the 25-d observation and pooled
+        # away. The centroid (cx,cy)∈[0,1]² IS computed upstream
+        # (observations[...,0:2]); this adds a learned embedding of the
+        # per-segment-mean centroid to each state token, exposing object location
+        # to the LLM. Provably uses information already present in the features.
+        spatial_pos_token: bool = False,
     ):
         super().__init__()
 
@@ -136,6 +153,28 @@ class TypedObjectTokenProjector(nn.Module):
             self.id_input_dim, llm_dim, proj_hidden_dim, num_proj_layers)
         self.project_state = self._build_mlp(
             self.state_input_dim, llm_dim, proj_hidden_dim, num_proj_layers)
+
+        # ---- P0: geometry / appearance decoupling ----
+        # geometry block = [traj, obs, p_visible, events]; appearance is the tail.
+        self.geom_dim = traj_dim + obs_dim + 1 + event_dim
+        self.decouple_state_appearance = bool(decouple_state_appearance)
+        if self.decouple_state_appearance:
+            self.state_norm_geom = nn.LayerNorm(self.geom_dim)
+            self.project_state_geom = self._build_mlp(
+                self.geom_dim, llm_dim, proj_hidden_dim, num_proj_layers)
+            if self.use_state_appearance:
+                self.state_norm_appear = nn.LayerNorm(appearance_dim)
+                self.project_state_appear = self._build_mlp(
+                    appearance_dim, llm_dim, proj_hidden_dim, num_proj_layers)
+
+        # ---- P0: explicit spatial-position token ----
+        # centroid (cx,cy) lives at observations[...,0:2], i.e. within the geom
+        # block at offset traj_dim. Embed it to llm_dim and add to state tokens.
+        self.spatial_pos_token = bool(spatial_pos_token)
+        self.centroid_offset = traj_dim  # index of cx within the geom/state block
+        if self.spatial_pos_token:
+            self.spatial_embed = nn.Sequential(
+                nn.Linear(2, llm_dim), nn.GELU(), nn.Linear(llm_dim, llm_dim))
 
         self.type_embed_id = nn.Parameter(torch.zeros(1, 1, llm_dim))
         self.type_embed_state = nn.Parameter(torch.zeros(1, 1, llm_dim))
@@ -613,12 +652,25 @@ class TypedObjectTokenProjector(nn.Module):
                 pooled = pooled / denom.clamp(min=1.0).unsqueeze(-1)
 
                 valid_m = torch.where(has)[0]
-                normed = self.state_norm(pooled[valid_m])
-                st_proj = self.project_state(normed)
+                feat = pooled[valid_m]                          # (n, state_input_dim)
+                if self.decouple_state_appearance:
+                    # Separate norm+projection per block so the 1152-d appearance
+                    # does not drown the 92-d geometry; sum keeps token count.
+                    geom = feat[..., :self.geom_dim]
+                    st_proj = self.project_state_geom(self.state_norm_geom(geom))
+                    if self.use_state_appearance:
+                        appear = feat[..., self.geom_dim:]
+                        st_proj = st_proj + self.project_state_appear(
+                            self.state_norm_appear(appear))
+                else:
+                    st_proj = self.project_state(self.state_norm(feat))
                 st_proj = (st_proj
                            + self.type_embed_state[0, 0]
                            + self.object_embed[0, valid_m]
                            + self.segment_embed[0, j, 0])
+                if self.spatial_pos_token:
+                    centroid = feat[..., self.centroid_offset:self.centroid_offset + 2]
+                    st_proj = st_proj + self.spatial_embed(centroid)
                 st_tokens[b, j, valid_m] = st_proj.to(dtype=dtype)
                 st_mask[b, j, valid_m] = 1.0
 
@@ -662,6 +714,8 @@ def build_typed_token_projector(config: Dict) -> TypedObjectTokenProjector:
         identity_source=config.get("identity_source", "pooled_patch"),
         appearance_dim=config.get("appearance_dim", config.get("patch_feat_dim", 1152)),
         use_state_appearance=config.get("use_state_appearance", True),
+        decouple_state_appearance=config.get("decouple_state_appearance", False),
+        spatial_pos_token=config.get("spatial_pos_token", False),
     )
 
 # =============================================================================
