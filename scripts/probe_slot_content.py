@@ -61,6 +61,12 @@ VIS_THR = 0.5
 MAX_PAIRS_PER_GROUP_PER_VIDEO = 2000
 
 
+def _fmt_gap(b, c):
+    if b is None or c is None:
+        return "n/a"
+    return f"{b - c:+.4f}"
+
+
 # --------------------------------------------------------------------------- #
 #  Encoding (matches train/eval: scene_cut passed)
 # --------------------------------------------------------------------------- #
@@ -99,19 +105,10 @@ def encode_one(model, video_path: Path, num_frames: int, image_size: int, device
 #  TEST 1: three cosine groups
 # --------------------------------------------------------------------------- #
 
-def cosine_groups(slots, p_vis, iid, rng, vis_thr=VIS_THR,
-                  max_pairs=MAX_PAIRS_PER_GROUP_PER_VIDEO):
-    """Sample cosine pairs for groups A / B / C within one video.
-
-    Returns dict of lists of cosines. All positions restricted to visible
-    (p_vis > thr) AND assigned (iid >= 0).
-    """
-    T, K, _ = slots.shape
-    sn = F.normalize(slots, dim=-1)
-
-    valid = (p_vis > vis_thr) & (iid >= 0)                  # (T, K)
-
-    # index positions by slot and by instance
+def _sample_index_pairs(valid, iid, rng, T, K, max_pairs):
+    """Sample (pos1, pos2) index pairs for groups A / B / C from the valid
+    (visible & assigned) positions of one video. Pairs are sampled ONCE so the
+    raw and mean-centered cosines are a PAIRED comparison on identical pairs."""
     by_slot = {k: [] for k in range(K)}
     by_inst = {}
     for t in range(T):
@@ -120,7 +117,7 @@ def cosine_groups(slots, p_vis, iid, rng, vis_thr=VIS_THR,
                 by_slot[k].append(t)
                 by_inst.setdefault(int(iid[t, k]), []).append((t, k))
 
-    cos_A, cos_B, cos_C = [], [], []
+    pairs_A, pairs_B, pairs_C = [], [], []
 
     # A: same slot, different times
     for k in range(K):
@@ -130,18 +127,15 @@ def cosine_groups(slots, p_vis, iid, rng, vis_thr=VIS_THR,
         n_pairs = min(len(ts), max_pairs // max(K, 1))
         for _ in range(n_pairs):
             t1, t2 = rng.sample(ts, 2)
-            cos_A.append(float(torch.dot(sn[t1, k], sn[t2, k])))
+            pairs_A.append(((t1, k), (t2, k)))
 
     # B: same instance, DIFFERENT slots
-    for u, pos in by_inst.items():
-        diff_slot_pairs = []
-        # cheap sampling: random pairs, keep those with k1 != k2
+    for _u, pos in by_inst.items():
         for _ in range(min(len(pos) * 2, max_pairs)):
             (t1, k1), (t2, k2) = rng.sample(pos, 2) if len(pos) >= 2 else (pos[0], pos[0])
             if k1 != k2:
-                diff_slot_pairs.append(((t1, k1), (t2, k2)))
-        for (t1, k1), (t2, k2) in diff_slot_pairs[:max_pairs]:
-            cos_B.append(float(torch.dot(sn[t1, k1], sn[t2, k2])))
+                pairs_B.append(((t1, k1), (t2, k2)))
+    pairs_B = pairs_B[:max_pairs]
 
     # C: different instances, DIFFERENT slots (fair baseline for B — under a
     # channel code, same-slot pairs are ≈1 regardless of instance and would
@@ -149,14 +143,52 @@ def cosine_groups(slots, p_vis, iid, rng, vis_thr=VIS_THR,
     all_pos = [(t, k) for t in range(T) for k in range(K) if valid[t, k]]
     if len(all_pos) >= 2:
         tries = 0
-        while len(cos_C) < max_pairs and tries < max_pairs * 4:
+        while len(pairs_C) < max_pairs and tries < max_pairs * 4:
             tries += 1
             (t1, k1), (t2, k2) = rng.sample(all_pos, 2)
             if k1 != k2 and int(iid[t1, k1]) != int(iid[t2, k2]):
-                cos_C.append(float(torch.dot(sn[t1, k1], sn[t2, k2])))
+                pairs_C.append(((t1, k1), (t2, k2)))
+    return pairs_A, pairs_B, pairs_C
 
-    return {"A_same_slot": cos_A, "B_same_instance_cross_slot": cos_B,
-            "C_diff_instance": cos_C}
+
+def _cos_on_pairs(sn, pairs):
+    return [float(torch.dot(sn[a[0], a[1]], sn[b[0], b[1]])) for a, b in pairs]
+
+
+def cosine_groups(slots, p_vis, iid, rng, vis_thr=VIS_THR,
+                  max_pairs=MAX_PAIRS_PER_GROUP_PER_VIDEO):
+    """Cosine groups A / B / C within one video, on BOTH raw slot vectors and
+    per-video mean-centered vectors (paired on identical sampled pairs).
+
+    Centering subtracts the mean of all valid slot vectors in the clip. The
+    common direction shared by every slot (scene/background, positional
+    collapse) inflates ALL pairwise cosines uniformly and can masquerade as a
+    B−C gap (raw C can sit at 0.6+ when slots collapse toward one direction);
+    removing it isolates the instance-discriminative content. The '_c' groups
+    are the anisotropy-robust signal — read B−C_centered for go/no-go.
+
+    All positions restricted to visible (p_vis > thr) AND assigned (iid >= 0).
+    """
+    T, K, _ = slots.shape
+    valid = (p_vis > vis_thr) & (iid >= 0)                  # (T, K)
+
+    sn_raw = F.normalize(slots, dim=-1)
+    if bool(valid.any()):
+        mu = slots[valid].mean(dim=0)                       # (D,) per-video mean
+    else:
+        mu = torch.zeros(slots.shape[-1], dtype=slots.dtype)
+    sn_cen = F.normalize(slots - mu, dim=-1)
+
+    pA, pB, pC = _sample_index_pairs(valid, iid, rng, T, K, max_pairs)
+
+    return {
+        "A_same_slot": _cos_on_pairs(sn_raw, pA),
+        "B_same_instance_cross_slot": _cos_on_pairs(sn_raw, pB),
+        "C_diff_instance": _cos_on_pairs(sn_raw, pC),
+        "A_c_same_slot": _cos_on_pairs(sn_cen, pA),
+        "B_c_same_instance_cross_slot": _cos_on_pairs(sn_cen, pB),
+        "C_c_diff_instance": _cos_on_pairs(sn_cen, pC),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -233,37 +265,48 @@ def linear_probe(per_video_samples, lam=1e-2, seed=0):
 #  Verdict
 # --------------------------------------------------------------------------- #
 
-def make_verdict(cosA, cosB, cosC, probe):
-    a = float(np.mean(cosA)) if cosA else float("nan")
-    b = float(np.mean(cosB)) if cosB else float("nan")
-    c = float(np.mean(cosC)) if cosC else float("nan")
+def make_verdict(cosA, cosB, cosC, cosAc, cosBc, cosCc, probe):
+    def _m(x):
+        return float(np.mean(x)) if len(x) else float("nan")
+    a, b, c = _m(cosA), _m(cosB), _m(cosC)
+    ac, bc, cc = _m(cosAc), _m(cosBc), _m(cosCc)
     gain = probe.get("content_gain_over_channel", float("nan"))
 
-    cos_channel_code = (a > 0.9) and (abs(b - c) < 0.1)
+    # Verdict uses the anisotropy-robust signals: CENTERED B−C (raw B−C is
+    # inflated by a shared per-clip direction) and the probe's content gain
+    # (R²slot − R²onehot, robust to global cosine inflation by construction).
+    bc_gap = bc - cc
+    cos_channel_code = (a > 0.9) and (abs(bc_gap) < 0.05)
     probe_channel_code = (not np.isnan(gain)) and (gain < 0.05)
 
     if cos_channel_code and probe_channel_code:
         verdict = "CHANNEL_CODE_CONFIRMED"
-        note = ("Slot vectors behave as channel codes: same-slot cosine is ~1 "
-                "regardless of content, same-instance-cross-slot is no more "
-                "similar than random, and the slot vector predicts appearance "
-                "no better than the slot index alone. Identity prototypes "
-                "built on slot-vector averaging carry near-zero content.")
-    elif (b - c > 0.15) and (gain > 0.15):
+        note = ("Slot vectors behave as channel codes: centered same-instance-"
+                "cross-slot is no more similar than random, and the slot vector "
+                "predicts appearance no better than the slot index alone. "
+                "Identity prototypes built on slot-vector cosine carry near-zero "
+                "content.")
+    elif (bc_gap > 0.15) and (gain > 0.15):
         verdict = "CONTENT_CODE"
-        note = ("Slot vectors carry real object content: cross-slot same-"
-                "instance similarity is clearly above random and the slot "
+        note = ("Slot vectors carry real object content: centered cross-slot "
+                "same-instance similarity is clearly above random AND the slot "
                 "vector predicts appearance well beyond the channel id.")
     else:
         verdict = "MIXED"
-        note = ("Partial content signal. Inspect the per-group histograms and "
-                "the R² gap; the content may be weak or video-dependent.")
+        note = ("Partial content signal. NOTE raw B−C is anisotropy-inflated; "
+                "trust B_minus_C_centered and the R² gain. If centered B−C ≈ 0 "
+                "while raw B−C > 0, the raw gap is a collapse/anisotropy "
+                "artifact, not instance content.")
 
     return {
         "mean_cos_A_same_slot": a,
         "mean_cos_B_same_instance_cross_slot": b,
         "mean_cos_C_diff_instance": c,
         "B_minus_C": b - c,
+        "mean_cos_A_centered": ac,
+        "mean_cos_B_centered": bc,
+        "mean_cos_C_centered": cc,
+        "B_minus_C_centered": bc_gap,
         "probe": probe,
         "verdict": verdict,
         "note": note,
@@ -326,6 +369,7 @@ def main():
     print(f"Probing {len(video_paths)} videos...")
 
     all_A, all_B, all_C = [], [], []
+    all_Ac, all_Bc, all_Cc = [], [], []
     probe_samples = []
     per_video = []
 
@@ -342,6 +386,9 @@ def main():
         all_A += groups["A_same_slot"]
         all_B += groups["B_same_instance_cross_slot"]
         all_C += groups["C_diff_instance"]
+        all_Ac += groups["A_c_same_slot"]
+        all_Bc += groups["B_c_same_instance_cross_slot"]
+        all_Cc += groups["C_c_diff_instance"]
 
         # probe samples: visible & assigned positions only
         valid_pos = [(t, k) for t in range(T) for k in range(K)
@@ -364,12 +411,15 @@ def main():
             "mean_A": float(np.mean(groups["A_same_slot"])) if groups["A_same_slot"] else None,
             "mean_B": float(np.mean(groups["B_same_instance_cross_slot"])) if groups["B_same_instance_cross_slot"] else None,
             "mean_C": float(np.mean(groups["C_diff_instance"])) if groups["C_diff_instance"] else None,
+            "mean_B_c": float(np.mean(groups["B_c_same_instance_cross_slot"])) if groups["B_c_same_instance_cross_slot"] else None,
+            "mean_C_c": float(np.mean(groups["C_c_diff_instance"])) if groups["C_c_diff_instance"] else None,
         }
         per_video.append(vid_rec)
-        print(f"  {vp.name}: A={vid_rec['mean_A']} B={vid_rec['mean_B']} C={vid_rec['mean_C']}")
+        print(f"  {vp.name}: B−C={_fmt_gap(vid_rec['mean_B'], vid_rec['mean_C'])} "
+              f"B−C_cen={_fmt_gap(vid_rec['mean_B_c'], vid_rec['mean_C_c'])}")
 
     probe = linear_probe(probe_samples, lam=args.ridge_lambda, seed=args.seed)
-    result = make_verdict(all_A, all_B, all_C, probe)
+    result = make_verdict(all_A, all_B, all_C, all_Ac, all_Bc, all_Cc, probe)
     result["per_video"] = per_video
     result["n_videos"] = len(per_video)
 
@@ -378,11 +428,15 @@ def main():
     with open(out, "w") as f:
         json.dump(result, f, indent=2)
 
-    print("\n=== COSINE GROUPS ===")
+    print("\n=== COSINE GROUPS (raw) ===")
     print(f"  A same-slot diff-time      : {result['mean_cos_A_same_slot']:.4f}")
     print(f"  B same-instance cross-slot : {result['mean_cos_B_same_instance_cross_slot']:.4f}")
     print(f"  C diff-instance            : {result['mean_cos_C_diff_instance']:.4f}")
-    print(f"  B - C                      : {result['B_minus_C']:.4f}")
+    print(f"  B - C (raw, anisotropy-inflated) : {result['B_minus_C']:.4f}")
+    print("=== COSINE GROUPS (per-clip mean-centered — anisotropy-robust) ===")
+    print(f"  B same-instance cross-slot : {result['mean_cos_B_centered']:.4f}")
+    print(f"  C diff-instance            : {result['mean_cos_C_centered']:.4f}")
+    print(f"  B - C (centered) ***go/no-go*** : {result['B_minus_C_centered']:.4f}")
     print("=== LINEAR PROBE (predict pooled SigLIP appearance) ===")
     print(f"  R² slot vector             : {probe.get('r2_slot_vector'):.4f}")
     print(f"  R² slot-index one-hot      : {probe.get('r2_slot_index_onehot'):.4f}")
