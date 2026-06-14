@@ -38,15 +38,23 @@ run on the SAME videos/seed to compare directly):
   B. grid temporal cos(grid[t,c], grid[t+Δ,c]) for Δ∈{1,5,10,20}, same cell,
      vs a cross (random different cell/time) floor.
 
-Verdict
--------
-  PATCH_GRID_HAS_TEMPORAL → centered frame-index R² > 0.1 OR grid cos decays
-    clearly with Δ (and the decay is markedly larger than the object-pooled
-    appearance's ~0.046). Motion is in the raw patches, lost at object pooling →
-    build a temporal-leaning patch channel (more frames, fewer cells, zero-init
-    gate, LoRA on).
-  PATCH_GRID_TEMPORALLY_FLAT → even the raw grid is flat → Temporal is not
-    recoverable from these features/sampling; a patch channel will not help.
+Verdict (anisotropy-robust)
+---------------------------
+SigLIP patch features are highly anisotropic (cross-cell cos ≈ 0.83), so the
+available cosine RANGE is [floor, ~1], not [0, 1] — absolute cos drops are tiny
+and misleading (this was a bug in the first version). The decision metric is the
+range-normalized "decorrelation fraction": how far a cell drifts from itself (Δ1)
+toward the fully-decorrelated cross-VIDEO floor by Δ. Object-pooled appearance
+traversed only ~16% of its range; that is the FLAT reference.
+  PATCH_GRID_HAS_TEMPORAL → decorrelation fraction at Δmax > 40% (≈2.5× the
+    object-pooled 16%) OR cell-centered frame-index R² > 0.1. Motion IS in the
+    raw patches and is discarded by object pooling → a temporal-leaning patch
+    channel (more frames, KEEP a spatial grid, whitened patches, zero-init gate,
+    LoRA) is worth building. NOTE: cosine cannot prove QA-usefulness — only an
+    actual build + ActivityNet-Temporal eval settles whether it helps.
+  PATCH_GRID_TEMPORALLY_FLAT → fraction ≈ the object-pooled ~16% → Temporal is
+    not recoverable from these features/sampling; a patch channel will not help.
+    Likely limit: frame-sampling density / video content, not object pooling.
 
 Pure inference; vision_features come from the frozen SigLIP, so any checkpoint
 works. Compare directly against outputs/probe_appearance_temporal.json.
@@ -166,9 +174,10 @@ def main():
     per_video = []
     decay_num = {d: 0.0 for d in DELTAS}; decay_den = {d: 0 for d in DELTAS}
     floor_sum = 0.0; floor_n = 0
+    floor_pool = []                 # (vid_idx, normalized cells) for a cross-video floor
     rng = random.Random(args.seed)
 
-    for vp in uniq:
+    for vid_idx, vp in enumerate(uniq):
         try:
             grid = grid_one(model, vp, args.num_frames, args.image_size,
                             args.grid_size, device)             # (T, C, D)
@@ -193,13 +202,19 @@ def main():
                     if t + d < T:
                         decay_num[d] += float((grid_n[t, c] * grid_n[t + d, c]).sum())
                         decay_den[d] += 1
-        # cross floor: random different (t,c) pairs (different cell or far apart)
+        # within-video cross-cell floor (informative for SigLIP spatial anisotropy)
         all_pos = [(t, c) for t in range(T) for c in range(C)]
         for _ in range(min(len(all_pos), 1000)):
             (t1, c1) = rng.choice(all_pos); (t2, c2) = rng.choice(all_pos)
             if c1 != c2:
                 floor_sum += float((grid_n[t1, c1] * grid_n[t2, c2]).sum())
                 floor_n += 1
+        # subsample normalized cells for the cross-VIDEO floor (works for any
+        # grid_size, incl. 1; a cleaner "fully decorrelated" reference than
+        # within-clip cross-cell, which can share scene content).
+        flat_n = grid_n.reshape(T * C, D)
+        sub = flat_n[torch.randperm(T * C)[:200]].clone()
+        floor_pool.append((vid_idx, sub))
         print(f"  {vp.name}: T={T} C={C}")
 
     def by_video_r2(key):
@@ -219,33 +234,66 @@ def main():
     r2_cen = by_video_r2("cen")
     decay = {f"cos_delta_{d}": (decay_num[d] / decay_den[d] if decay_den[d] else float("nan"))
              for d in DELTAS}
-    floor = floor_sum / floor_n if floor_n else float("nan")
+    floor = floor_sum / floor_n if floor_n else float("nan")     # within-video cross-cell
+
+    # cross-VIDEO floor = "fully decorrelated" reference (works for grid_size=1 too,
+    # where there is no cross-cell pair). This is the right denominator: SigLIP
+    # patch features are highly anisotropic, so the available cosine RANGE is
+    # [floor, ~1], not [0, 1]. Absolute cos drops are tiny and misleading.
+    cv_sum = 0.0; cv_n = 0
+    if len(floor_pool) >= 2:
+        cat = torch.cat([t for _, t in floor_pool], 0)
+        owner = torch.cat([torch.full((t.shape[0],), vi, dtype=torch.long)
+                           for vi, t in floor_pool])
+        M = cat.shape[0]; fr = random.Random(args.seed)
+        for _ in range(min(6000, M * 3)):
+            i = fr.randrange(M); j = fr.randrange(M)
+            if owner[i] != owner[j]:
+                cv_sum += float((cat[i] * cat[j]).sum()); cv_n += 1
+    cross_video_floor = cv_sum / cv_n if cv_n else float("nan")
 
     cos1 = decay[f"cos_delta_{DELTAS[0]}"]; cosL = decay[f"cos_delta_{DELTAS[-1]}"]
     drop = cos1 - cosL if not (np.isnan(cos1) or np.isnan(cosL)) else float("nan")
-    # APPEARANCE (object-pooled) reference drop was ~0.046; require the raw grid to
-    # be clearly more dynamic than that, and a positive object-specific R².
+    # Range-normalized "decorrelation fraction": how far a cell's feature drifts
+    # from itself (Δ1) toward the fully-decorrelated floor by Δ. THIS is the
+    # anisotropy-robust temporal metric (the earlier absolute-drop threshold was
+    # the bug). Reference: object-pooled appearance traversed 0.046/0.296 ≈ 16%.
+    floor_ref = cross_video_floor if not np.isnan(cross_video_floor) else floor
+    span = (cos1 - floor_ref) if (not np.isnan(cos1) and not np.isnan(floor_ref)) else float("nan")
+    frac = {d: ((cos1 - decay[f"cos_delta_{d}"]) / span)
+            if (not np.isnan(span) and span > 1e-6) else float("nan") for d in DELTAS}
+    frac_last = frac[DELTAS[-1]]
+    REF_OBJ_FRAC = 0.157  # object-pooled appearance range-traversal (probe_appearance_temporal)
+
     has_temporal = (not np.isnan(r2_cen) and r2_cen > 0.1) or \
-                   (not np.isnan(drop) and drop > 0.10 and not np.isnan(floor) and cosL > floor + 0.03)
-    verdict = ("PATCH_GRID_HAS_TEMPORAL — the raw patch grid carries decodable "
-               "temporal structure (more dynamic than the object-pooled appearance). "
-               "Motion is lost at object pooling; a temporal-leaning patch channel "
-               "(more frames, fewer cells, zero-init gate, LoRA on) is worth "
-               "building.") if has_temporal else (
-               "PATCH_GRID_TEMPORALLY_FLAT — even the raw patch grid is temporally "
-               "flat; Temporal is not recoverable from these features/sampling. A "
-               "patch channel will not help. The limit is sampling/content, not the "
-               "object pooling.")
+                   (not np.isnan(frac_last) and frac_last > 0.40)
+    verdict = ("PATCH_GRID_HAS_TEMPORAL — range-normalized, the raw patch grid drifts "
+               f"{frac_last*100:.0f}% toward the decorrelated floor by Δ{DELTAS[-1]} "
+               f"(vs object-pooled appearance ~{REF_OBJ_FRAC*100:.0f}%), i.e. markedly "
+               "more dynamic. Motion IS present in raw patches and is discarded by "
+               "object pooling. A temporal-leaning patch channel (more frames, KEEP a "
+               "spatial grid, whitened patches, zero-init gate, LoRA) is worth building "
+               "— but cosine cannot prove QA-usefulness; only build+eval settles that."
+               ) if has_temporal else (
+               "PATCH_GRID_TEMPORALLY_FLAT — even range-normalized, the raw patch grid "
+               f"drifts only {frac_last*100:.0f}% toward the floor by Δ{DELTAS[-1]} "
+               f"(~object-pooled {REF_OBJ_FRAC*100:.0f}%). Temporal is not recoverable "
+               "from these features/sampling; a patch channel will not help. Likely "
+               "limit: frame sampling density / video content, not object pooling.")
 
     result = {
         "n_videos": len(per_video),
         "grid_size": args.grid_size,
         "r2_frame_index_raw": r2_raw,
-        "r2_frame_index_cell_centered": r2_cen,     # decision metric
+        "r2_frame_index_cell_centered": r2_cen,
         "grid_temporal_cos_decay": decay,
         "cos_decay_drop_d1_to_dlast": drop,
         "cross_cell_cos_floor": floor,
-        "reference_object_pooled_appearance_drop": 0.046,  # from probe_appearance_temporal
+        "cross_video_cos_floor": cross_video_floor,
+        "range_span_cos1_minus_floor": span,
+        "decorrelation_fraction": frac,                 # ***decision metric***
+        "decorrelation_fraction_last": frac_last,
+        "reference_object_pooled_fraction": REF_OBJ_FRAC,
         "verdict": verdict,
     }
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
@@ -253,13 +301,18 @@ def main():
 
     print(f"\n=== RAW PATCH GRID {args.grid_size}x{args.grid_size} TEMPORAL STRUCTURE ===")
     print(f"  R² frame-index ← grid (raw)           : {r2_raw:.4f}")
-    print(f"  R² frame-index ← grid (cell-centered) : {r2_cen:.4f}   ***decision***")
+    print(f"  R² frame-index ← grid (cell-centered) : {r2_cen:.4f}")
     print("  cos(grid[t], grid[t+Δ]) same cell:")
     for d in DELTAS:
         print(f"    Δ={d:>2}: {decay[f'cos_delta_{d}']:.4f}")
-    print(f"  cross-cell floor                      : {floor:.4f}")
-    print(f"  decay drop (Δ1→Δ{DELTAS[-1]})              : {drop:.4f}   "
-          f"(object-pooled appearance ref ≈ 0.046)")
+    print(f"  cross-cell floor (within video)       : {floor:.4f}")
+    print(f"  cross-VIDEO floor (decorrelated ref)  : {cross_video_floor:.4f}")
+    print(f"  cosine range (Δ1 − floor)             : {span:.4f}")
+    print("  >>> decorrelation fraction (range-normalized; DECISION):")
+    for d in DELTAS:
+        fv = frac[d]
+        print(f"    Δ={d:>2}: {fv*100:5.1f}%" if not np.isnan(fv) else f"    Δ={d:>2}:   n/a")
+    print(f"    object-pooled appearance reference   : {REF_OBJ_FRAC*100:.0f}%")
     print(f"\nVERDICT: {verdict}")
     print(f"Saved: {args.output}")
 
