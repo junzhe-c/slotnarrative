@@ -133,17 +133,15 @@ projector:
   appearance_dim: 1152                # raw SigLIP hidden size
   use_state_appearance: true
 
-  # ---- P0 token-interface fixes (first-principles stage analysis) ----
-  # State features are 92-d geometry + 1152-d appearance; a single norm+MLP lets
-  # appearance (93% of dims) drown the geometry/motion signal that Temporal/
-  # Spatial/Motion need. decouple_state_appearance gives geometry its own
-  # norm+head (summed) so it isn't dimension-drowned.
-  decouple_state_appearance: true
-  # No explicit spatial token today — "where" is only the centroid buried in the
-  # 25-d obs and pooled away. The centroid (obs[...,0:2]) IS computed upstream;
-  # spatial_pos_token embeds the per-segment-mean centroid and adds it to each
-  # state token, exposing object location to the LLM (uses existing info).
-  spatial_pos_token: true
+  # ---- P0 token-interface fixes — DISABLED (reverted to the 44.24% baseline) ----
+  # decouple_state_appearance + spatial_pos_token were tried in run #1 and
+  # REGRESSED: overall 44.24% -> 42.3%, with Spatial (the spatial-token target)
+  # the worst type (0.199). Diagnosis: they force the weak/frag-noisy geometry &
+  # centroid signal into tokens with equal weight, diluting the appearance signal
+  # the baseline single-MLP could down-weight. Kept code (config-gated) for the
+  # record but turned OFF. This config now reproduces the 44.24% baseline exactly.
+  decouple_state_appearance: false
+  spatial_pos_token: false
 
   # ---- Fragment filtering (inventory selection) ----
   # Down-weights scattered background slots so they don't enter the object
