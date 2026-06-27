@@ -124,6 +124,8 @@ class SlotNarrativeVQAModel(nn.Module):
             appearance_dim=projector_config.get(
                 "appearance_dim", projector_config.get("patch_feat_dim", 1152)),
             use_state_appearance=projector_config.get("use_state_appearance", True),
+            decouple_state_appearance=projector_config.get("decouple_state_appearance", False),
+            spatial_pos_token=projector_config.get("spatial_pos_token", False),
         )
 
         # Optional patch bypass (dual-channel): feeds raw SigLIP patch features

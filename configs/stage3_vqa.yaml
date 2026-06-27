@@ -171,6 +171,10 @@ projector:
 llm:
   model_name: "/root/autodl-tmp/Qwen2-7B-Instruct"
   lora:
+    # noLoRA for the first run: the 44.24% baseline (pooled identity) was noLoRA,
+    # and LoRA was measured to be a wash. Keeping noLoRA isolates the effect of
+    # the P0 token fixes (decouple + spatial). Flip to true for a later ablation.
+    enable: false
     r: 128
     alpha: 256
     dropout: 0.05
