@@ -25,7 +25,7 @@ import argparse
 
 import torch
 
-from common import load_model, read_jsonl
+from common import load_model, read_jsonl, set_paper_style
 from fig_qa_examples import render_cards, select_cases
 
 
@@ -49,6 +49,7 @@ def main():
     ap.add_argument("--out", default="paper_figs/out/fig_failure_cases")
     args = ap.parse_args()
 
+    set_paper_style()
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     model = load_model(args.config, args.checkpoint, device)
     rows = read_jsonl(args.scored_file)

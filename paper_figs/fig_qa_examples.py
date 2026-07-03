@@ -27,9 +27,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from common import (TYPE_NAMES, color_map_for_ids, encode, find_video,
-                    instance_id_grid, load_frames, load_model, overlay,
-                    pick_uniform, read_jsonl, savefig, style_axes_off)
+from common import (BAD_COLOR, OK_COLOR, TEXT_DARK, TEXT_MUTED, TYPE_NAMES,
+                    clean_instance_grid, color_map_for_ids, encode, find_video,
+                    load_frames, load_model, pick_uniform, read_jsonl,
+                    savefig, set_paper_style, style_axes_off, time_label,
+                    wrap_line, overlay_smooth)
 
 
 def is_correct(rec: dict) -> Optional[bool]:
@@ -71,8 +73,8 @@ def render_cards(cases: List[dict], model, video_dir: str, num_frames: int,
     n_rows = len(cases)
     n_cols = n_show + 1
     fig, axmat = plt.subplots(n_rows, n_cols,
-                              figsize=(2.1 * n_show + 3.4, 2.15 * n_rows),
-                              gridspec_kw={"width_ratios": [1] * n_show + [1.6]})
+                              figsize=(1.9 * n_show + 3.9, 2.0 * n_rows),
+                              gridspec_kw={"width_ratios": [1] * n_show + [1.85]})
     if n_rows == 1:
         axmat = axmat[None, :]
 
@@ -84,15 +86,15 @@ def render_cards(cases: List[dict], model, video_dir: str, num_frames: int,
 
         frames_u8, x, cut = load_frames(vpath, num_frames, image_size, device)
         enc = encode(model, x, cut)
-        grids = instance_id_grid(enc["attn_slot"], enc["iid"], enc["p_vis"])
+        grids = clean_instance_grid(enc["attn_norm"], enc["iid"], enc["p_vis"])
         colors = color_map_for_ids(grids)
         ts = pick_uniform(frames_u8.shape[0], n_show)
 
         for j, t in enumerate(ts):
             ax = axmat[i, j]
-            ax.imshow(overlay(frames_u8[t], grids[t], colors))
+            ax.imshow(overlay_smooth(frames_u8[t], grids[t], colors, alpha=0.50))
             if i == 0:
-                ax.set_title(f"t={t}", fontsize=9)
+                ax.set_title(time_label(t, frames_u8.shape[0]))
             style_axes_off(ax)
 
         # text panel
@@ -101,24 +103,29 @@ def render_cards(cases: List[dict], model, video_dir: str, num_frames: int,
         ty = TYPE_NAMES.get(int(rec.get("answer_type", -1)), "?")
         ok = is_correct(rec)
         wrong = (ok is False) or mark_wrong
-        pred_color = "#e34948" if wrong else "#008300"
-        mark = "✗" if wrong else "✓"
+        pred_color = BAD_COLOR if wrong else OK_COLOR
+        status = "Wrong" if wrong else "Correct"
         lines = [
-            (f"[{ty}]", "#52514e", 9, "normal"),
-            ("Q: " + rec["question"], "#0b0b0b", 10, "normal"),
-            ("GT: " + str(rec.get("gt_answer", "")), "#52514e", 10, "normal"),
-            (f"Ours: {rec.get('pred_answer', '')}  {mark}", pred_color, 10, "bold"),
+            (f"{ty} QA", TEXT_MUTED, 8.5, "bold"),
+            ("Q: " + wrap_line(rec["question"], width=42, max_chars=170),
+             TEXT_DARK, 9, "normal"),
+            ("GT: " + wrap_line(str(rec.get("gt_answer", "")), width=42, max_chars=95),
+             TEXT_MUTED, 8.8, "normal"),
+            (f"Ours ({status}): " +
+             wrap_line(str(rec.get("pred_answer", "")), width=36, max_chars=105),
+             pred_color, 9, "bold"),
         ]
         if baseline is not None:
             b = baseline.get(str(rec.get("question_id")))
             if b is not None:
-                lines.append(("Baseline: " + b, "#8f8e88", 9.5, "normal"))
+                lines.append(("Baseline: " + wrap_line(b, width=38, max_chars=105),
+                              "#8f8e88", 8.5, "normal"))
         y = 0.92
         for txt, col, fs, fw in lines:
             ax.text(0.02, y, txt, transform=ax.transAxes, fontsize=fs,
-                    color=col, fontweight=fw, va="top", wrap=True)
-            y -= 0.22
-    fig.tight_layout()
+                    color=col, fontweight=fw, va="top")
+            y -= 0.13 + 0.065 * txt.count("\n")
+    fig.subplots_adjust(wspace=0.04, hspace=0.08)
     savefig(fig, out_stem)
 
 
@@ -142,6 +149,7 @@ def main():
     ap.add_argument("--out", default="paper_figs/out/fig_qa_examples")
     args = ap.parse_args()
 
+    set_paper_style()
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     model = load_model(args.config, args.checkpoint, device)
     rows = read_jsonl(args.pred_file)
