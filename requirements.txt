@@ -1,0 +1,12 @@
+torch==2.8.0
+torchvision==0.23.0
+pytorch-lightning==2.5.6
+transformers==4.57.0
+peft==0.19.1
+numpy==1.26.4
+scipy==1.15.3
+PyYAML==6.0.3
+tensorboard==2.19.0
+tqdm>=4.66,<5
+opencv-python-headless==4.11.0.86
+openai==2.31.0

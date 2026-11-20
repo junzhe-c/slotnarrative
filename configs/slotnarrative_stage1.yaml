@@ -1,0 +1,115 @@
+data_type: real_video
+data_has_gt: false
+model:
+  vision_encoder:
+    name: siglip
+    checkpoint: google/siglip-so400m-patch14-384
+    freeze: true
+  feature_adapter:
+    enable: true
+    hidden_dim: null
+    num_layers: 2
+  slot_attention:
+    num_slots: 11
+    slot_dim: 256
+    num_iterations: 3
+    num_iterations_first: 3
+    num_iterations_other: 2
+    hidden_dim: 1024
+  learned_init:
+    enable: true
+  predictor:
+    num_layers: 1
+    num_heads: 4
+  decoder:
+    enable: true
+    type: dinosaur
+    hidden_dim: 1024
+    num_layers: 4
+    num_heads: 8
+  presence_estimator:
+    enable: false
+data:
+  video_dir: datasets/videoinstruct/videos
+  num_frames: 100
+  chunk_size: 8
+  image_size: 384
+  batch_size: 32
+  num_workers: 8
+  prefetch_factor: 4
+  val_ratio: 0.02
+  horizontal_flip: true
+  spatial_aug:
+    enable: false
+  scene_cut:
+    enable: true
+    method: hsv_bhattacharyya
+    threshold: 0.35
+    h_bins: 50
+    s_bins: 60
+    prefer_same_shot_chunks: true
+    max_retries: 3
+loss:
+  reconstruction:
+    weight: 1.0
+    type: mse
+  contrast:
+    weight: 0.05
+    start_steps: 1500
+    warmup_steps: 1500
+    temperature: 0.1
+    batch_contrast: true
+  srl:
+    enable: true
+    schedule: step
+    reg_start_steps: 0
+    reg_end_steps: 5000
+    reg_phase_weight: 0.3
+    reg_weight: 0.05
+    reg_k: 5
+    cl_start_steps: 10000
+    cl_warmup_steps: 1000
+    cl_weight: 0.05
+    enc_cons_weight: 0.25
+    dec_cons_weight: 1.0
+    temperature: 0.1
+    base_temperature: 0.1
+    topk: 16
+    group_frame: 4
+    patch_sample_size: 128
+    contrast_dim: 256
+    smoothness_weight: 0.005
+  presence:
+    weight: 0.0
+  align:
+    enable: false
+    weight: 0.5
+    start_steps: 0
+    warmup_steps: 2000
+    vision_dim: 1152
+    num_layers: 1
+    detach_target: true
+    visibility_threshold: 0.5
+trainer:
+  max_steps: 50000
+  max_epochs: -1
+  log_every_n_steps: 250
+  val_check_interval: 2500
+  check_val_every_n_epoch: null
+  gradient_clip_val: 0.05
+optimizer:
+  name: adamw
+  lr: 0.00015
+  weight_decay: 0.0
+  betas:
+  - 0.9
+  - 0.999
+scheduler:
+  name: cosine
+  warmup_steps: 1500
+  min_lr: 2.0e-06
+checkpoint:
+  save_top_k: 1
+  monitor: val/loss_rec
+  mode: min
+  milestones_enabled: false
