@@ -298,20 +298,6 @@ class ObjectMemoryBank(nn.Module):
         # SHOULD use as the object identity, instead of the per-slot lifecycle
         # counter that inflates one real object into many uids.
         instance_id_map = torch.full((B, T, K), -1, device=device, dtype=torch.long)
-        # Batch-level diagnostics for re-id pipeline.
-        reid_reappeared_total = torch.zeros((), device=device)
-        reid_with_memory_candidates_total = torch.zeros((), device=device)
-        reid_candidate_pairs_total = torch.zeros((), device=device)
-        reid_matched_total = torch.zeros((), device=device)
-        reid_row_above_threshold_total = torch.zeros((), device=device)
-        reid_row_best_score_sum = torch.zeros((), device=device)
-        reid_row_best_score_count = torch.zeros((), device=device)
-        # Object-level diagnostics (deduplicated by pseudo object id per frame).
-        object_count_total = torch.zeros((), device=device)
-        object_exist_ratio_sum = torch.zeros((), device=device)
-        object_visible_ratio_sum = torch.zeros((), device=device)
-        object_ratio_count = torch.zeros((), device=device)
-
         for b in range(B):
             # ============================================================
             # Initialize 6-field memory entries from frame 0
@@ -360,13 +346,13 @@ class ObjectMemoryBank(nn.Module):
             was_visible = (p_visible[b, 0] > self.visibility_threshold)
             # slot -> pseudo object id. -1 means no active object for this slot.
             slot_object_ids = [-1 for _ in range(K)]
-            object_exist_frames = []
-            object_visible_frames = []
+            next_object_id = 0
 
             def _new_object_id():
-                object_exist_frames.append(0)
-                object_visible_frames.append(0)
-                return len(object_exist_frames) - 1
+                nonlocal next_object_id
+                object_id = next_object_id
+                next_object_id += 1
+                return object_id
 
             # Frame 0: mint ids only for visible slots (matches inventory semantics).
             visible0 = (p_visible[b, 0] > self.visibility_threshold).tolist()
@@ -375,13 +361,6 @@ class ObjectMemoryBank(nn.Module):
                     oid = _new_object_id()
                     slot_object_ids[k] = oid
                     mem_object_id[k] = oid
-            frame_visible_ids = {
-                slot_object_ids[k] for k in range(K)
-                if slot_object_ids[k] >= 0 and visible0[k]
-            }
-            for oid in frame_visible_ids:
-                object_exist_frames[oid] += 1
-                object_visible_frames[oid] += 1
             # Snapshot frame-0 instance ids (visible slots only).
             for k in range(K):
                 if visible0[k] and slot_object_ids[k] >= 0:
@@ -406,10 +385,10 @@ class ObjectMemoryBank(nn.Module):
                 if reappeared.any():
                     reapp_indices = torch.where(reappeared)[0]
                     num_reapp = reapp_indices.numel()
-                    reid_reappeared_total = reid_reappeared_total + float(num_reapp)
-                    # Re-ID candidates should be stored but not currently visible,
-                    # otherwise a reappeared slot can collide with an actively tracked object.
-                    stored_mask = mem_valid & (~is_visible)
+                    # Start from every valid memory entry. A reappearing slot must
+                    # be allowed to match its own inactive history when the raw
+                    # slot index is reused; active identities are filtered below.
+                    stored_mask = mem_valid.clone()
 
                     # DUPLICATE-OID GUARD: never offer a memory whose oid is
                     # already active on a still-visible slot. Re-issuing such an
@@ -431,12 +410,6 @@ class ObjectMemoryBank(nn.Module):
                     if stored_mask.any():
                         stored_indices = torch.where(stored_mask)[0]
                         num_stored = stored_indices.numel()
-                        reid_with_memory_candidates_total = (
-                            reid_with_memory_candidates_total + float(num_reapp)
-                        )
-                        reid_candidate_pairs_total = (
-                            reid_candidate_pairs_total + float(num_reapp * num_stored)
-                        )
                         score_matrix = torch.empty(num_reapp, num_stored, device=device)
 
                         stored_ids = F.normalize(mem_slot_proto[stored_indices], dim=-1)
@@ -517,19 +490,11 @@ class ObjectMemoryBank(nn.Module):
                                     (self.w_trajectory / wn) * sim_traj
                                 )
 
-                        row_best_scores = score_matrix.max(dim=1).values
-                        reid_row_best_score_sum = reid_row_best_score_sum + row_best_scores.sum()
-                        reid_row_best_score_count = reid_row_best_score_count + float(num_reapp)
-                        reid_row_above_threshold_total = (
-                            reid_row_above_threshold_total
-                            + (row_best_scores > self.reid_threshold).float().sum()
-                        )
 
                         matched_rows, matched_cols, matched_scores = self._greedy_one_to_one_match(
                             score_matrix,
                             self.reid_threshold,
                         )
-                        reid_matched_total = reid_matched_total + float(matched_rows.numel())
 
                         matched_reapp = set()
                         for row, col, score in zip(matched_rows.tolist(), matched_cols.tolist(), matched_scores.tolist()):
@@ -708,14 +673,6 @@ class ObjectMemoryBank(nn.Module):
                         slot_object_ids[k] = new_oid
                         mem_object_id[k] = new_oid
 
-                frame_visible_ids = {
-                    slot_object_ids[k] for k in range(K)
-                    if slot_object_ids[k] >= 0 and bool(is_visible[k].item())
-                }
-                for oid in frame_visible_ids:
-                    object_exist_frames[oid] += 1
-                    object_visible_frames[oid] += 1
-
                 # Snapshot: visible slots only (aligns with object_index_map).
                 for k in range(K):
                     if bool(is_visible[k].item()) and slot_object_ids[k] >= 0:
@@ -723,33 +680,10 @@ class ObjectMemoryBank(nn.Module):
 
                 was_visible = is_visible
 
-            num_objects = len(object_exist_frames)
-            if num_objects > 0:
-                object_count_total = object_count_total + float(num_objects)
-                for oid in range(num_objects):
-                    object_exist_ratio_sum = (
-                        object_exist_ratio_sum + (object_exist_frames[oid] / float(T))
-                    )
-                    object_visible_ratio_sum = (
-                        object_visible_ratio_sum + (object_visible_frames[oid] / float(T))
-                    )
-                object_ratio_count = object_ratio_count + float(num_objects)
-
         return {
             'persistent_states': persistent,
             'reid_events': reid_events,
             'reid_scores': reid_scores,
             'new_object_events': new_object_events,
             'instance_id_map': instance_id_map,
-            'reid_reappeared_total': reid_reappeared_total,
-            'reid_with_memory_candidates_total': reid_with_memory_candidates_total,
-            'reid_candidate_pairs_total': reid_candidate_pairs_total,
-            'reid_matched_total': reid_matched_total,
-            'reid_row_above_threshold_total': reid_row_above_threshold_total,
-            'reid_row_best_score_sum': reid_row_best_score_sum,
-            'reid_row_best_score_count': reid_row_best_score_count,
-            'object_count_total': object_count_total,
-            'object_exist_ratio_sum': object_exist_ratio_sum,
-            'object_visible_ratio_sum': object_visible_ratio_sum,
-            'object_ratio_count': object_ratio_count,
         }

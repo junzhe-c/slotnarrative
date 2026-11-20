@@ -1,44 +1,4 @@
-"""
-SlotNarrative Stage 2 Unified Training Script (Epoch-Based).
-
-Trains the Stage-2 object state space modules (TrajectoryEncoder,
-TrajPredHead, PresenceEstimator, ObjectMemoryBank) on top of a frozen
-Stage-1 SA backbone. The SA + Adapter + Predictor + Decoder are loaded
-from the Stage-1 checkpoint and kept frozen throughout
-(``sa_lr_multiplier=0.0`` in yaml).
-
-Training is epoch-based to match Stage 1. The cosine LR schedule resolves
-total steps from ``trainer.estimated_stepping_batches`` at runtime, so it
-remains correct under any GPU/batch configuration.
-
-Supports both MOVi (synthetic, with GT masks for ablation) and real video
-(no GT, pseudo-label presence). Architecture is fully yaml-driven so the
-same script handles every Stage-2 variant.
-
-Usage:
-    # Real video (default Stage 2 — train all new modules from scratch)
-    python scripts/train_stage2.py \\
-        --config configs/stage2_real_video.yaml \\
-        --load_from ./outputs/slotnarrative_stage1/checkpoints/best.ckpt \\
-        --output_dir ./outputs/stage2_real \\
-        --devices 2 --precision bf16-mixed
-
-    # Override max_epochs from CLI
-    python scripts/train_stage2.py \\
-        --config configs/stage2_real_video.yaml \\
-        --load_from ./outputs/slotnarrative_stage1/checkpoints/best.ckpt \\
-        --max_epochs 20
-
-    # Resume interrupted training (full state)
-    python scripts/train_stage2.py \\
-        --config configs/stage2_real_video.yaml \\
-        --resume_from ./outputs/stage2_real/checkpoints/last.ckpt
-
-    # MOVi-C ablation
-    python scripts/train_stage2.py \\
-        --config configs/stage2_step3.yaml \\
-        --data_config configs/data/movi_c_stage2.yaml \\
-        --load_from ./outputs/slotnarrative_stage1/checkpoints/best.ckpt
+"""Train trajectory and presence modules on real videos using a frozen Stage-1 checkpoint.
 """
 
 import argparse
@@ -63,7 +23,6 @@ from pytorch_lightning.callbacks import (
 )
 from pytorch_lightning.loggers import TensorBoardLogger, CSVLogger
 
-from data import datamodules
 from data.video_chatgpt_dataset import VideoChatGPTDataModule
 from losses import SlotContrastLoss, ReconstructionLoss, PresenceLoss
 from models.slot_video_encoder import build_slot_video_encoder
@@ -73,7 +32,6 @@ from models.narrative.presence_estimator import PresenceEstimator
 from models.narrative.memory_bank import PresenceGatedStateHold, ObjectMemoryBank
 from tqdm import tqdm
 from utils.config import Config, load_config
-from utils.metrics import VideoARI, VideoIoU
 
 
 # =============================================================================
@@ -424,163 +382,8 @@ class Stage2UnifiedModule(pl.LightningModule):
         total_loss = self._compute_losses(outputs, batch, batch_idx=batch_idx, prefix="val")
         self.log("val/loss", total_loss, prog_bar=True, sync_dist=True, on_epoch=True)
 
-        # FG-ARI / mBO (only for MOVi with GT)
-        seg_key = 'segmentations' if 'segmentations' in batch else 'segmentation'
-        if seg_key in batch:
-            attention = outputs['attention']
-            pred_masks = self._attention_to_masks(attention, (H, W))
-            gt_masks = self._process_gt_masks(batch[seg_key], pred_masks.shape)
-            if gt_masks is not None:
-                try:
-                    ari_m = VideoARI(ignore_background=True, ignore_overlaps=True)
-                    mbo_m = VideoIoU(ignore_background=True, ignore_overlaps=True, matching='overlap')
-                    ari_m.update(gt_masks, pred_masks)
-                    v_ari = ari_m.compute()
-                    if not torch.isnan(v_ari):
-                        self.log("val/fg_ari", v_ari.to(frames.device), sync_dist=True, on_epoch=True)
-                    mbo_m.update(gt_masks, pred_masks)
-                    v_mbo = mbo_m.compute()
-                    if not torch.isnan(v_mbo):
-                        self.log("val/mbo", v_mbo.to(frames.device), sync_dist=True, on_epoch=True)
-                except Exception as e:
-                    if batch_idx == 0:
-                        logging.warning(f"Metric error: {e}")
-
-        # ================================================================
-        # State persistence probe (for ±Memory ablation on MOVi-C)
-        # ================================================================
-        # Measures how well persistent_state stays stable across occlusion.
-        # For each GT object that disappears (mass→0) and reappears, compute
-        # cosine similarity between its state BEFORE disappearance and state
-        # AFTER reappearance. Memory Bank should keep this high by freezing
-        # state while occluded; baseline (no memory) should drift.
-        if self.data_has_gt and seg_key in batch:
-            self._state_persistence_probe(outputs, batch[seg_key], prefix="val")
-
         return total_loss
 
-    @torch.no_grad()
-    def _state_persistence_probe(self, outputs, gt_masks_raw, prefix="val"):
-        """
-        Detect occlusion events in GT and measure state vector similarity
-        between last-visible and first-reappearance frames.
-
-        Only called on MOVi-C validation (requires GT masks).
-        Logs: val/state_persist_cos_before_after, val/num_occlusion_events
-        """
-        try:
-            attention_normalized = outputs.get(
-                'attention_normalized', outputs['attention']
-            ).detach()
-            slots = outputs['slots'].detach()
-            vision_features = outputs.get('vision_features')
-            if vision_features is not None:
-                vision_features = vision_features.detach()
-
-            # Recompute the same pipeline as training to get persistent state
-            scene_cut_mask = outputs.get("scene_cut_mask")
-            observation = self.obs_extractor(
-                attention_normalized,
-                vision_features,
-                scene_cut_mask=scene_cut_mask,
-            )
-            traj = self.trajectory_encoder(
-                observation,
-                scene_cut_mask=scene_cut_mask,
-            )  # (B, T, K, D)
-
-            # Get persistent state after memory (if enabled)
-            if self.enable_presence and self.enable_memory:
-                spatial_stats = self.obs_extractor.get_spatial_stats(observation)
-                presence_out = self.presence_estimator(slots, spatial_stats)
-                p_visible = presence_out['p_visible']
-                if self.memory_phase == "A":
-                    persistent = self.memory(traj, p_visible)
-                else:
-                    # Phase B path — skip the probe (not the Phase A ablation target)
-                    return
-            else:
-                persistent = traj
-
-            B, T, K, D = persistent.shape
-
-            # Detect occlusion events from GT: per GT object, find frames where
-            # mass drops to 0 then recovers. Match GT objects to slots by
-            # dominant attention overlap (same logic as presence_loss).
-            gt = self._process_gt_masks(
-                gt_masks_raw, (B, T, K, self.spatial_size, self.spatial_size)
-            )
-            if gt is None:
-                return
-
-            # gt: (B, T, K_gt, H, W) binary. Compute per-frame area per GT object.
-            # We use a permissive matching: for each GT slot g, pick predicted
-            # slot k that has highest mean attention overlap across visible frames.
-            gt_flat = gt.float().flatten(-2)  # (B, T, K_gt, N)
-            attn = attention_normalized  # (B, T, K, N), sum_n=1
-
-            cos_scores = []
-            event_count = 0
-
-            for b in range(B):
-                # Per-GT visibility: area > threshold
-                area_g = gt_flat[b].sum(dim=-1)  # (T, K_gt)
-                vis_g = (area_g > 4).float()  # (T, K_gt), threshold 4 pixels
-                K_gt = vis_g.shape[-1]
-
-                # Match GT → slot by mean overlap on visible frames
-                attn_b = attn[b]  # (T, K, N)
-                for g in range(K_gt):
-                    vis_frames = vis_g[:, g].nonzero(as_tuple=True)[0]
-                    if len(vis_frames) < 4:
-                        continue
-                    # Detect occlusion pattern: at least one gap
-                    vis_bool = vis_g[:, g].bool()
-                    # Find first disappearance: last visible frame before a gap
-                    t_before = -1
-                    t_after = -1
-                    state = "visible"
-                    for t in range(T):
-                        if state == "visible" and vis_bool[t]:
-                            t_before = t
-                        elif state == "visible" and not vis_bool[t] and t_before >= 0:
-                            state = "occluded"
-                        elif state == "occluded" and vis_bool[t]:
-                            t_after = t
-                            break
-                    if t_before < 0 or t_after < 0 or t_after - t_before < 2:
-                        continue
-
-                    # Match this GT to a predicted slot
-                    gt_flat_g = gt_flat[b, vis_frames, g]  # (n_vis, N)
-                    attn_vis = attn_b[vis_frames]  # (n_vis, K, N)
-                    # overlap[k] = mean_{t, n} attn_vis[t,k,n] * gt_flat_g[t,n]
-                    overlap = (attn_vis * gt_flat_g.unsqueeze(1)).sum(dim=-1).mean(dim=0)
-                    k = overlap.argmax().item()
-
-                    # State before vs state after
-                    s_before = persistent[b, t_before, k]  # (D,)
-                    s_after = persistent[b, t_after, k]  # (D,)
-                    cos = F.cosine_similarity(
-                        s_before.unsqueeze(0), s_after.unsqueeze(0)
-                    ).item()
-                    cos_scores.append(cos)
-                    event_count += 1
-
-            if event_count > 0:
-                mean_cos = sum(cos_scores) / len(cos_scores)
-                self.log(
-                    f"{prefix}/state_persist_cos",
-                    torch.tensor(mean_cos, device=slots.device),
-                    sync_dist=True, on_epoch=True,
-                )
-                self.log(
-                    f"{prefix}/num_occlusion_events",
-                    torch.tensor(float(event_count), device=slots.device),
-                    sync_dist=True, on_epoch=True, reduce_fx="sum",
-                )
-        except Exception as e:
-            logging.warning(f"state_persistence_probe failed: {e}")
 
     # ================================================================
     # Loss computation
@@ -707,36 +510,6 @@ class Stage2UnifiedModule(pl.LightningModule):
                 pseudo_visible = (conf > self.tau_visible).float().detach()
                 pseudo_exist = (conf > self.tau_exist).float().detach()
 
-                # DEBUG: log first batch to diagnose pseudo-label issues
-                if prefix == "train" and batch_idx is not None and batch_idx < 3:
-                    has_norm = 'attention_normalized' in outputs
-                    # Object/time diagnostics to complement slot-time mean ratios.
-                    # pseudo_* are (B, T, K). We report:
-                    # 1) per-video number of slots that ever appear/visible,
-                    # 2) visible 0->1 event density as a proxy of reappearance triggers,
-                    # 3) confidence tier fractions under (tau_exist, tau_visible).
-                    exist_any_per_video = pseudo_exist.amax(dim=1).sum(dim=-1).float()   # (B,)
-                    visible_any_per_video = pseudo_visible.amax(dim=1).sum(dim=-1).float()  # (B,)
-                    vis_prev = pseudo_visible[:, :-1]
-                    vis_now = pseudo_visible[:, 1:]
-                    vis_rise_events = ((vis_prev < 0.5) & (vis_now > 0.5)).float()
-                    vis_rise_rate = vis_rise_events.mean()
-                    conf_high = (conf > self.tau_visible).float().mean()
-                    conf_mid = ((conf > self.tau_exist) & (conf <= self.tau_visible)).float().mean()
-                    conf_low = (conf <= self.tau_exist).float().mean()
-                    logging.info(
-                        f"[DEBUG pseudo-label] batch={batch_idx} | "
-                        f"has_attn_norm={has_norm} | N={N} | "
-                        f"peak: mean={peak.mean():.6f} min={peak.min():.6f} max={peak.max():.6f} | "
-                        f"entropy: mean={entropy.mean():.4f} | "
-                        f"conf: mean={conf.mean():.4f} min={conf.min():.4f} max={conf.max():.4f} | "
-                        f"tau_v={self.tau_visible} tau_e={self.tau_exist} | "
-                        f"exist_ratio={pseudo_exist.mean():.4f} visible_ratio={pseudo_visible.mean():.4f} | "
-                        f"exist_any/video={exist_any_per_video.mean():.2f} visible_any/video={visible_any_per_video.mean():.2f} | "
-                        f"visible_rise_rate={vis_rise_rate:.4f} | "
-                        f"conf_tiers(low/mid/high)=({conf_low:.3f}/{conf_mid:.3f}/{conf_high:.3f})"
-                    )
-
                 # BCE on pseudo labels for both exist and visible
                 loss_exist_pseudo = F.binary_cross_entropy_with_logits(
                     presence_out['logits_exist'],
@@ -754,132 +527,12 @@ class Stage2UnifiedModule(pl.LightningModule):
                 self.log(f"{prefix}/pseudo_exist_ratio", pseudo_exist.mean(), **log_kw)
                 self.log(f"{prefix}/pseudo_visible_ratio", pseudo_visible.mean(), **log_kw)
 
-            # Memory bank (no loss contribution — purely for state persistence)
-            if self.enable_memory:
-                with torch.no_grad():
-                    centroids = self.obs_extractor.get_centroids(observation)  # (B, T, K, 2)
-                    if self.memory_phase == "A":
-                        persistent = self.memory(traj, p_visible)
-                    else:
-                        mem_out = self.memory(
-                            states=traj,
-                            slots=slots,
-                            p_visible=p_visible,
-                            centroids=centroids,
-                            p_exist=presence_out.get('p_exist'),
-                            observations=observation,
-                            attention=attn_detached,
-                            vision_features=vision_features,
-                            scene_cut_mask=scene_cut_mask,
-                        )
-                        persistent = mem_out['persistent_states']
-                        self.log(f"{prefix}/reid_events", mem_out['reid_events'].sum(), **log_kw)
-                        self.log(f"{prefix}/reid_score_mean",
-                                 mem_out['reid_scores'][mem_out['reid_events'] > 0].mean()
-                                 if mem_out['reid_events'].sum() > 0
-                                 else torch.zeros(
-                                     (), device=mem_out['reid_scores'].device, dtype=mem_out['reid_scores'].dtype
-                                 ), **log_kw)
-                        # Re-ID diagnostics: split "candidate trigger" vs "score/threshold".
-                        reapp_total = mem_out['reid_reappeared_total']
-                        cand_total = mem_out['reid_with_memory_candidates_total']
-                        matched_total = mem_out['reid_matched_total']
-                        row_cnt = mem_out['reid_row_best_score_count']
-                        row_above = mem_out['reid_row_above_threshold_total']
-                        row_best_mean = (
-                            mem_out['reid_row_best_score_sum'] / row_cnt.clamp(min=1.0)
-                        )
-                        self.log(f"{prefix}/reid_reappeared_total", reapp_total, **log_kw)
-                        self.log(f"{prefix}/reid_with_memory_candidates_total", cand_total, **log_kw)
-                        self.log(f"{prefix}/reid_candidate_pairs_total", mem_out['reid_candidate_pairs_total'], **log_kw)
-                        self.log(f"{prefix}/reid_matched_total", matched_total, **log_kw)
-                        self.log(
-                            f"{prefix}/reid_candidate_coverage",
-                            cand_total / reapp_total.clamp(min=1.0),
-                            **log_kw,
-                        )
-                        self.log(
-                            f"{prefix}/reid_accept_rate_among_candidates",
-                            matched_total / cand_total.clamp(min=1.0),
-                            **log_kw,
-                        )
-                        self.log(
-                            f"{prefix}/reid_row_above_threshold_rate",
-                            row_above / row_cnt.clamp(min=1.0),
-                            **log_kw,
-                        )
-                        self.log(f"{prefix}/reid_row_best_score_mean", row_best_mean, **log_kw)
-                        obj_cnt = mem_out['object_ratio_count']
-                        self.log(f"{prefix}/object_count_estimated", mem_out['object_count_total'], **log_kw)
-                        self.log(
-                            f"{prefix}/object_exist_ratio_mean",
-                            mem_out['object_exist_ratio_sum'] / obj_cnt.clamp(min=1.0),
-                            **log_kw,
-                        )
-                        self.log(
-                            f"{prefix}/object_visible_ratio_mean",
-                            mem_out['object_visible_ratio_sum'] / obj_cnt.clamp(min=1.0),
-                            **log_kw,
-                        )
-            else:
-                persistent = traj
-
-        # Diagnostics
-        with torch.no_grad():
-            if self.obs_extractor.enable_motion:
-                # Motion stats are at indices 12:18 in observation
-                flow_mag = observation[:, 1:, :, 15]  # flow_magnitude
-                if flow_mag.numel() > 0:
-                    self.log(f"{prefix}/flow_mag_mean", flow_mag.mean(), **log_kw)
-
-            self.log(f"{prefix}/desc_norm", observation.norm(dim=-1).mean(), **log_kw)
-
         return total_loss
 
     # ================================================================
     # Helpers
     # ================================================================
 
-    def _attention_to_masks(self, attention, image_size):
-        B, T, K, N = attention.shape
-        H, W = image_size
-        patch_h = int(N ** 0.5)
-        attention = attention.reshape(B * T, K, patch_h, patch_h)
-        attention = F.interpolate(attention, size=(H, W), mode='bilinear', align_corners=False)
-        slot_idx = attention.argmax(dim=1)
-        masks = F.one_hot(slot_idx, num_classes=K).permute(0, 3, 1, 2).float()
-        return masks.reshape(B, T, K, H, W)
-
-    def _process_gt_masks(self, gt_masks, target_shape):
-        B, T, K_pred, H, W = target_shape
-        try:
-            if gt_masks.dim() == 4:
-                gt_h, gt_w = gt_masks.shape[-2], gt_masks.shape[-1]
-                if gt_h != H or gt_w != W:
-                    gt_masks = F.interpolate(
-                        gt_masks.float().unsqueeze(1), size=(T, H, W), mode='nearest'
-                    ).squeeze(1).long()
-                num_classes = int(gt_masks.max().item()) + 1
-                gt_masks = F.one_hot(gt_masks.long(), num_classes=num_classes)
-                gt_masks = gt_masks.permute(0, 1, 4, 2, 3).float()
-            elif gt_masks.dim() == 5:
-                if gt_masks.shape[2] < gt_masks.shape[3] and gt_masks.shape[2] < gt_masks.shape[4]:
-                    gt_masks = gt_masks.float()
-                elif gt_masks.shape[-1] < gt_masks.shape[-2]:
-                    gt_masks = gt_masks.permute(0, 1, 4, 2, 3).float()
-                else:
-                    gt_masks = gt_masks.float()
-                gt_h, gt_w = gt_masks.shape[-2], gt_masks.shape[-1]
-                if gt_h != H or gt_w != W:
-                    B_gt, T_gt, K_gt = gt_masks.shape[:3]
-                    gt_masks = gt_masks.reshape(B_gt * T_gt, K_gt, gt_h, gt_w)
-                    gt_masks = F.interpolate(gt_masks, size=(H, W), mode='nearest')
-                    gt_masks = gt_masks.reshape(B_gt, T_gt, K_gt, H, W)
-            else:
-                return None
-            return gt_masks
-        except Exception:
-            return None
 
     # ================================================================
     # Optimizer
@@ -1000,8 +653,6 @@ def setup_logging(output_dir: Path, rank: int = 0):
 def parse_args():
     parser = argparse.ArgumentParser(description="Stage 2 Unified: Object State Space Model")
     parser.add_argument("--config", type=str, required=True)
-    parser.add_argument("--data_config", type=str, default=None, help="MOVi data config (not needed for real video)")
-    parser.add_argument("--data_dir", type=str, default="./dataset")
     parser.add_argument("--video_dir", type=str, default=None,
                         help="Override cfg.data.video_dir for real-video training")
     parser.add_argument("--output_dir", type=str, default="./outputs/stage2")
@@ -1038,8 +689,8 @@ def main():
     grad_clip = trainer_cfg.get("gradient_clip_val", 1.0)
     accum_batches = trainer_cfg.get("accumulate_grad_batches", 1)
 
-    # Data: MOVi (webdataset) or real video
-    data_type = cfg.get("data_type", "movi")
+    # Real-video data
+    data_type = cfg.get("data_type", "real_video")
     if data_type == "real_video":
         data_cfg = cfg.get("data", {})
         scene_cfg = data_cfg.get("scene_cut", {})
@@ -1065,9 +716,7 @@ def main():
             scene_cut_max_retries=scene_cfg.get("max_retries", 3),
         )
     else:
-        assert args.data_config is not None, "MOVi data requires --data_config"
-        data_cfg = load_config(args.data_config)
-        data_module = datamodules.build(data_cfg, data_dir=args.data_dir)
+        raise ValueError("This package uses data_type=real_video.")
 
     # Model
     module = Stage2UnifiedModule(cfg)

@@ -1,42 +1,6 @@
-"""
-Evaluate SlotNarrative Stage 3 on open-ended VideoQA benchmarks:
-    MSVD-QA, MSRVTT-QA, ActivityNet-QA
+"""Generate open-ended answers on MSVD-QA, MSRVTT-QA, and ActivityNet-QA.
 
-Follows the Video-LLaVA evaluation protocol (PKU-YuanGroup/Video-LLaVA).
-Format: per-sample JSON with {video_name, question, answer, ...}.
-
-Workflow:
-    1. Build Stage3VQAModule and load weights (see checkpoint options below)
-    2. Iterate over eval samples → model.generate_answer(...) → pred string
-    3. Dump {question_id, question, gt_answer, pred_answer} per line
-    4. (Optional) Offload the JSONL to a separate GPT/OpenAI-compatible judge
-       script for scoring.  This script does NOT call any external LLM; scoring
-       can be done afterwards with Video-LLaVA's `eval_gpt_review_*.py`.
-
-Usage:
-    # Pipeline test with random projector/LoRA (sanity check only — DO NOT trust the numbers)
-    python scripts/eval_videollava_qa.py \\
-        --config configs/stage3_vqa.yaml \\
-        --stage2_checkpoint ./outputs/stage2_real_8chunk/checkpoints/best.ckpt \\
-        --dataset activitynet \\
-        --qa_file /path/to/ActivityNet-QA/test_q.json \\
-        --video_dir /path/to/ActivityNet-QA/videos \\
-        --output_file outputs/eval_anetqa_test.jsonl \\
-        --num_samples 20
-
-    # Full eval after Stage-3 training (Stage-3 ckpt already contains frozen encoder)
-    python scripts/eval_videollava_qa.py \\
-        --config configs/stage3_vqa.yaml \\
-        --stage3_checkpoint ./outputs/stage3_vqa_m11_s8/checkpoints/last.ckpt \\
-        --dataset activitynet \\
-        --qa_file /root/autodl-tmp/Activitynet_Zero_Shot_QA/test_q.json \\
-        --video_dir /root/autodl-tmp/Activitynet_Zero_Shot_QA/all_test \\
-        --output_file outputs/eval_anetqa.jsonl
-
-    # 2-GPU data parallel (see msvd.sh): shard 0/2 on GPU0, shard 1/2 on GPU1
-    CUDA_VISIBLE_DEVICES=0 python scripts/eval_videollava_qa.py ... \\
-        --device cuda:0 --shard_id 0 --num_shards 2 --batch_size 2 \\
-        --output_file outputs/eval_shard0.jsonl
+Prediction JSONL files are scored with scripts/score_open_ended_qa.py.
 """
 import argparse
 import json

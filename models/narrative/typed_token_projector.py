@@ -285,11 +285,9 @@ class TypedObjectTokenProjector(nn.Module):
         # Scatter: for each (t, k) with a valid object ID, accumulate
         weight_sum = torch.zeros(U, device=device, dtype=dtype)
         # Per-(t, object) weight accumulator for state-feature aggregation.
-        # With cross-slot instance ids, two slots legitimately sharing one oid
-        # in the SAME frame is real and common; the old `obj_feats[t,idx] = ...`
-        # overwrite kept an arbitrary one of them (whichever k came last). We
-        # aggregate by the same visibility×objectness weight instead, so the
-        # cleaner / more visible slot dominates the per-frame state feature.
+        # One-to-one memory matching should make each object a singleton within
+        # a frame. Weighted accumulation keeps this path well-defined if a noisy
+        # or legacy identity map nevertheless contains duplicate assignments.
         feat_wsum = torch.zeros(T, U, device=device, dtype=dtype)
         # Per-object objectness accumulation (mean over its visible frames),
         # used to down-rank fragment-dominated objects in the top-M prune.
@@ -366,120 +364,6 @@ class TypedObjectTokenProjector(nn.Module):
             importance = importance[top]
 
         return id_protos, obj_feats, obj_mask, importance, M
-
-    # NOTE: diagnostic only. Pass the SAME identity-source features used in
-    # training (pooled appearance under Plan A) as the first argument, or the
-    # reported prototypes/importance will not match the training-time inventory.
-    def build_inventory_meta(
-        self,
-        slots: torch.Tensor,
-        state_feats: torch.Tensor,
-        p_visible: torch.Tensor,
-        obj_map: torch.Tensor,
-    ) -> Dict:
-        """
-        Build clip inventory S and return slot↔object membership for debugging.
-
-        Returns:
-            dict with keys:
-              - M, U: final / raw object counts
-              - unique_uids: all clip-level object IDs before top-M prune
-              - kept_uids: object IDs that enter final inventory S
-              - dropped_uids: pruned object IDs (when U > max_objects)
-              - importance: (U,) tensor aligned with unique_uids
-              - membership: list[dict] per uid with slot_indices, n_assignments,
-                last_slot (slot k at final visible frame)
-              - id_protos, obj_mask, obj_feats: same as _build_inventory
-        """
-        T, K, _ = slots.shape
-        device = slots.device
-
-        unique_ids = obj_map[obj_map >= 0].unique()
-        U = int(unique_ids.numel())
-
-        membership: List[Dict] = []
-        if U == 0:
-            best_k = int(p_visible.sum(0).argmax().item())
-            id_protos, obj_feats, obj_mask, importance, M = self._build_inventory(
-                slots, state_feats, p_visible, obj_map,
-            )
-            return {
-                "M": M, "U": 0,
-                "unique_uids": [],
-                "kept_uids": [0],
-                "dropped_uids": [],
-                "importance": importance,
-                "membership": [{
-                    "uid": 0,
-                    "slot_indices": [best_k],
-                    "n_assignments": int(T),
-                    "last_slot": best_k,
-                    "visible_frames": int(T),
-                }],
-                "id_protos": id_protos,
-                "obj_mask": obj_mask,
-                "obj_feats": obj_feats,
-            }
-
-        uid_to_idx = {int(u): i for i, u in enumerate(unique_ids.tolist())}
-        slot_sets = [set() for _ in range(U)]
-        assign_counts = torch.zeros(U, device=device)
-        last_slot = [-1] * U
-        last_t = [-1] * U
-
-        for t in range(T):
-            for k in range(K):
-                uid = int(obj_map[t, k].item())
-                if uid < 0:
-                    continue
-                idx = uid_to_idx[uid]
-                slot_sets[idx].add(k)
-                assign_counts[idx] += 1
-                if p_visible[t, k] > self.visibility_threshold:
-                    last_slot[idx] = k
-                    last_t[idx] = t
-
-        id_protos, obj_feats, obj_mask, importance, M = self._build_inventory(
-            slots, state_feats, p_visible, obj_map,
-        )
-
-        if U > self.max_objects:
-            top = importance.argsort(descending=True)[: self.max_objects]
-            kept_idx = top.tolist()
-            dropped_idx = [i for i in range(U) if i not in set(kept_idx)]
-        else:
-            kept_idx = list(range(U))
-            dropped_idx = []
-
-        uid_list = [int(unique_ids[i]) for i in range(U)]
-        kept_uids = [uid_list[i] for i in kept_idx]
-        dropped_uids = [uid_list[i] for i in dropped_idx]
-
-        for i, uid in enumerate(uid_list):
-            vis_frames = int(obj_mask[:, i].sum().item()) if i < obj_mask.shape[1] else 0
-            membership.append({
-                "uid": uid,
-                "slot_indices": sorted(slot_sets[i]),
-                "n_assignments": int(assign_counts[i].item()),
-                "last_slot": last_slot[i],
-                "last_visible_t": last_t[i],
-                "visible_frames": vis_frames,
-                "in_final_S": i in kept_idx,
-                "importance": float(importance[i].item()) if i < importance.numel() else 0.0,
-            })
-
-        return {
-            "M": M,
-            "U": U,
-            "unique_uids": uid_list,
-            "kept_uids": kept_uids,
-            "dropped_uids": dropped_uids,
-            "importance": importance,
-            "membership": membership,
-            "id_protos": id_protos,
-            "obj_mask": obj_mask,
-            "obj_feats": obj_feats,
-        }
 
     # ------------------------------------------------------------------ #
     #  Segmentation

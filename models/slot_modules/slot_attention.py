@@ -2,7 +2,7 @@
 Slot Attention module.
 
 Based on official SlotContrast implementation:
-https://github.com/slotcontrast/slotcontrast/blob/main/slotcontrast/modules/groupers.py
+https://github.com/martius-lab/slotcontrast/blob/main/slotcontrast/modules/groupers.py
 
 Key points from official implementation:
 1. Learned initialization (固定的，每个slot一个向量，不加噪声)

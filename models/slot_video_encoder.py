@@ -589,23 +589,6 @@ class SlotVideoEncoder(nn.Module):
         
         return outputs
     
-    def get_slot_attention_weights(
-        self,
-        frames: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        Get slot attention weights for visualization.
-        
-        Args:
-            frames: (B, T, C, H, W)
-            
-        Returns:
-            Attention weights (B, T, K, N)
-        """
-        with torch.no_grad():
-            outputs = self.encode_frames(frames)
-        
-        return outputs['attention']
 
 
 def build_slot_video_encoder(config: Dict[str, Any]) -> SlotVideoEncoder:

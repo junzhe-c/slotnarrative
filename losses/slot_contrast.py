@@ -2,7 +2,7 @@
 SlotContrast Loss for temporally consistent object-centric learning.
 
 Based on official implementation:
-https://github.com/slotcontrast/slotcontrast/blob/main/slotcontrast/losses.py
+https://github.com/martius-lab/slotcontrast/blob/main/slotcontrast/losses.py
 
 官方实现核心逻辑：
 ```python

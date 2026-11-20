@@ -1,36 +1,7 @@
-"""
-GPT judge scoring for open-ended VideoQA (MSVD-QA, MSRVTT-QA, ActivityNet-QA).
+"""Score VideoQA predictions with an OpenAI-compatible judge.
 
-Follows the Video-ChatGPT / Video-LLaVA evaluation protocol:
-    - Prompt GPT-3.5-turbo (or any OpenAI-compatible endpoint) with the
-      question, ground-truth answer, and predicted answer.
-    - Request a strict JSON output: {"pred": "yes"/"no", "score": 0..5}.
-    - Aggregate:
-        accuracy = mean(pred == "yes")
-        score    = mean(score)
-
-Input:
-    A JSONL from eval_videollava_qa.py. Each line must have:
-        {question, gt_answer, pred_answer, question_id, video_name}
-
-Output:
-    - <input>.scored.jsonl : per-sample judge output
-    - <input>.summary.json : {accuracy, score, num_scored, num_failed}
-
-Usage:
-    export OPENAI_API_KEY=replace_with_your_api_key
-    export OPENAI_BASE_URL=https://openrouter.ai/api/v1
-    python scripts/score_open_ended_qa.py \
-        --input outputs/eval_epoch2/activitynet.jsonl \
-        --output outputs/eval_epoch2/activitynet.scored.jsonl \
-        --model gpt-3.5-turbo \
-        --concurrent 20
-
-Optional (non-OpenAI endpoint, e.g. local vLLM / Azure):
-    export OPENAI_API_KEY=dummy
-    export OPENAI_BASE_URL=http://localhost:8000/v1
-    python scripts/score_open_ended_qa.py --input ... --output ... \
-        --model your-local-model
+Set OPENAI_API_KEY in the environment. OPENAI_BASE_URL optionally selects
+a compatible endpoint. The judge model is selected with --model.
 """
 import argparse
 import json

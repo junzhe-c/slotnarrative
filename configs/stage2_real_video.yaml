@@ -1,217 +1,107 @@
-# =============================================================================
-# SlotNarrative Stage 2 — Object State Space Model on Video-ChatGPT 100K
-# =============================================================================
-#
-# Loads from Stage 1 best checkpoint (DINOSAUR + delayed SlotContrast on
-# Video-ChatGPT real video, chunk_size=8).
-#
-# Architecture in this stage (frozen SA backbone):
-#   - SA + Adapter + Predictor + Decoder: FROZEN (sa_lr_multiplier=0.0)
-#     → loaded weights from Stage 1, kept unchanged
-#   - ObservationExtractor (25-d, zero-param): runs every step
-#   - TrajectoryEncoder (CausalConv1D): TRAINABLE, this stage's main module
-#   - TrajPredHead (proxy task: state → observation): TRAINABLE
-#   - PresenceEstimator: TRAINABLE (Tier 2 pseudo-labels, no GT masks)
-#   - ObjectMemoryBank (Phase B): TRAINABLE (re-ID head)
-#
-# Training is epoch-based (matching Stage 1 style). Cosine LR schedule
-# resolves total steps from trainer.estimated_stepping_batches at runtime.
-# =============================================================================
 data_type: real_video
 data_has_gt: false
-
-# ============================================
-# Model Configuration  —  MUST match Stage 1 ckpt
-# ============================================
 model:
   vision_encoder:
     name: siglip
-    checkpoint: /root/cjz/siglip
+    checkpoint: google/siglip-so400m-patch14-384
     freeze: true
-
   feature_adapter:
     enable: true
-    hidden_dim: null              # null → bottleneck = vision feat dim (matches Stage 1)
+    hidden_dim: null
     num_layers: 2
-
-  # Must match Stage 1 EXACTLY for the checkpoint to load:
   slot_attention:
     num_slots: 11
-    slot_dim: 256                 # Stage 1 final config
+    slot_dim: 256
     num_iterations: 3
     num_iterations_first: 3
-    num_iterations_other: 2       # Stage 1 final config (was 3 in some intermediates)
-    hidden_dim: 1024              # Stage 1 final config (was 4096 in some intermediates)
-
+    num_iterations_other: 2
+    hidden_dim: 1024
   learned_init:
     enable: true
-
   predictor:
     num_layers: 1
     num_heads: 4
-
-  # Transformer decoder — matches Stage 1
   decoder:
     enable: true
     type: dinosaur
-    hidden_dim: 1024              # d_model = slot_dim
+    hidden_dim: 1024
     num_layers: 4
     num_heads: 8
-
-# ============================================
-# Stage-2 specific modules
-# ============================================
 observation:
   enable_motion: true
   enable_morphology: true
   clamp_kurtosis: 6.0
-
 trajectory_encoder:
   input_dim: 25
   hidden_dim: 128
   output_dim: 64
   kernel_size: 5
   num_layers: 3
-
 traj_pred_head:
   hidden_dim: 64
-  deltas: [1, 3]
-
+  deltas:
+  - 1
+  - 3
 presence:
   enable: true
   hidden_dim: 128
-  # Pseudo-label confidence thresholds (Tier 2, real video only).
-  # See diagnostic_real_video.py on ActivityNet for calibration:
-  #   conf > 10 (46%) : exist=1, visible=1
-  #   3 < conf ≤ 10   : exist=1, visible=0
-  #   conf ≤ 3 (29%)  : exist=0, visible=0
   tau_visible: 5.0
   tau_exist: 3.0
-
 memory:
   enable: true
-  phase: B                        # Phase B: memory bank with re-ID
+  phase: B
   visibility_threshold: 0.5
   w_identity: 0.5
   w_position: 0.3
   w_state: 0.2
-  # w_patch: 0.2 / w_trajectory: 0.1 use module defaults
   reid_threshold: 0.3
-  # Scene-cut re-ID weights: at a shot boundary, motion cues are unreliable,
-  # so matching uses ONLY appearance (slot identity + SigLIP patch), internally
-  # renormalized to a cosine-scale score in [-1, 1]. The SAME object can still
-  # re-ID across a cut (high appearance similarity); a new object falls below
-  # reid_threshold and starts a fresh identity. Velocity is reset after a cut.
   w_identity_cut: 0.5
   w_patch_cut: 0.5
-
-# ============================================
-# Data Configuration  —  full 100 frames per video
-# ============================================
 data:
-  video_dir: "/root/autodl-tmp/ActivityNet_Train_Videos_Video-ChatGPT/activitynet_videos"
-  num_frames: 100                 # full sequence (Stage 2 needs long temporal context)
-  # NOTE: NO chunk_size here. Stage 2 uses the complete 100-frame trajectory.
+  video_dir: datasets/videoinstruct/videos
+  num_frames: 100
   image_size: 384
-  batch_size: 16                   # slot_dim=256 (vs 64 prev) → ~4× activation; B=2 safer
+  batch_size: 16
   num_workers: 4
   prefetch_factor: 2
   val_ratio: 0.02
-
-  # ----------------------------------------------------------------------
-  # Scene-cut detection — MUST match the Stage-1 encoder's training regime.
-  #
-  # The frozen Stage-1 encoder was trained with scene-aware recurrent slot
-  # init: at a hard cut it resets to learned_init instead of carrying the
-  # previous frame's predicted slots. If Stage 2 runs the same encoder over
-  # the full 100-frame sequence WITHOUT the cut mask, the recurrent state
-  # leaks across shot boundaries — an out-of-distribution input the encoder
-  # never saw in training, polluting trajectories and re-ID across cuts.
-  #
-  # Settings copied from configs/slotnarrative_stage1.yaml. Over the full
-  # 100-frame sequence (chunk_size=None) the dataset computes the mask on the
-  # whole clip; prefer_same_shot_chunks only affects chunked sampling and is
-  # inert here, so it is left false.
-  # ----------------------------------------------------------------------
   scene_cut:
     enable: true
     method: hsv_bhattacharyya
     threshold: 0.35
     h_bins: 50
     s_bins: 60
-    prefer_same_shot_chunks: false   # inert when chunk_size=None (full sequence)
+    prefer_same_shot_chunks: false
     max_retries: 3
-
-# ============================================
-# Loss Configuration  —  SA frozen, so rec/contrast disabled
-# ============================================
 loss:
-  # SA + decoder are frozen → reconstruction loss has no recipient gradient.
-  # Setting weight=0 short-circuits the forward path entirely.
   reconstruction:
     weight: 0.0
     type: mse
-
-  # Same reason — contrast loss target is SA's slots, which are frozen.
   contrast:
     weight: 0.0
     temperature: 0.1
     batch_contrast: true
-
-  # Stage 2's main objective: predict next observation from state.
   traj_pred:
     weight: 0.5
-
-  # Presence supervision via pseudo-labels (lower weight because labels are noisy).
   presence:
     weight: 0.2
-
-# ============================================
-# Trainer Configuration  —  epoch-based (matches Stage 1 style)
-# ============================================
 trainer:
-  # 30 epochs over Video-ChatGPT 100K real video. At batch_size=2 × 2 GPUs
-  # = 4 effective batch, 1 epoch ≈ 6500 iters per GPU. 30 epochs ≈ 200K iters
-  # — comparable to the original 50K step budget at batch=4 but with twice
-  # the dataset coverage (each video seen ~30 times instead of ~15).
   max_epochs: 20
   log_every_n_steps: 100
   check_val_every_n_epoch: 1
-  # 1.0 matches Stage 1 (DINOSAUR Table 18). New Stage 2 modules
-  # (trajectory_encoder, presence, memory) are conv/MLP at moderate scale,
-  # so 1.0 is the safe default.
   gradient_clip_val: 1.0
-
-# ============================================
-# Optimizer Configuration
-# ============================================
 optimizer:
   name: adam
-  lr: 0.0002                      # lower than Stage 1 (4e-4) — finetune-scale LR
-  # SA fully frozen:
-  #   sa_lr_multiplier=0.0 → flips requires_grad=False on SA/Adapter/
-  #   Predictor/Decoder, so backward skips them and Adam never touches them.
-  # Rationale:
-  #   (1) Stage 1 SA already converged (L_rec 1.88) — further updates from
-  #       noisy Stage-2 objectives risk destabilizing slot identity.
-  #   (2) Pseudo-label presence is noisy supervision; gradient flow back
-  #       through SA could pollute the object-centric grouping.
-  #   (3) Aligns with Slot-VLM's design (SA frozen during downstream).
+  lr: 0.0002
   sa_lr_multiplier: 0.0
   weight_decay: 0.0
-  betas: [0.9, 0.999]
-
-# ============================================
-# Learning Rate Scheduler  —  epoch-based
-# ============================================
+  betas:
+  - 0.9
+  - 0.999
 scheduler:
   name: cosine
-  warmup_epochs: 1                # ~1 epoch warmup, matches Stage 1
-  min_lr: 0.000001
-
-# ============================================
-# Checkpoint Configuration
-# ============================================
+  warmup_epochs: 1
+  min_lr: 1.0e-06
 checkpoint:
   save_top_k: 1
   monitor: val/loss

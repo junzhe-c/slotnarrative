@@ -1,54 +1,6 @@
-"""
-SlotNarrative Stage 1 Training Script (Step-Based, 100k-step SRL schedule).
+"""Train recurrent slots, feature reconstruction, SRL, and SlotContrast on real videos.
 
-Stage 1: train SA on real video (Video-ChatGPT 100K) with the DINOSAUR +
-SlotContrast objective:
-
-    L_stage1 = w_rec * L_recon + w_contrast * L_contrast
-
-    L_recon    — DINOSAUR-style feature reconstruction back to frozen
-                 SigLIP-SO400M patch features (Seitzer et al., ICLR 2023).
-    L_contrast — Cross-frame slot InfoNCE (Manasyan et al., CVPR 2024),
-                 implemented by ``losses/slot_contrast.py``.
-
-Anti-collapse is provided by L_recon; no mass-balance term, no presence
-supervision (Stage 1 runs on real video without GT masks).
-
-Training is step-based by default. The recommended 100k-step schedule is:
-
-    0   – 10k  : L_base + L_reg
-    10k – 20k  : L_base only
-    20k – 60k  : L_base + L_CL
-    60k – 100k : L_base + L_CL + scene-aware SlotContrast
-
-Validation can run every fixed number of optimizer steps via
-``trainer.val_check_interval``.
-
-Single-yaml workflow (matching scripts/train_stage2.py):
-    Data settings are inlined under ``data:`` in the main yaml; no
-    ``--data_config`` / ``--data_dir`` flags are required.
-
-Usage:
-    # Standard real-video run
-    python scripts/train_slotnarrative_stage1.py \\
-        --config configs/slotnarrative_stage1.yaml \\
-        --output_dir ./outputs/slotnarrative_stage1 \\
-        --devices 2 --precision bf16-mixed
-
-    # Override max_epochs from CLI
-    python scripts/train_slotnarrative_stage1.py \\
-        --config configs/slotnarrative_stage1.yaml \\
-        --max_epochs 30
-
-    # Warm-start from a previous checkpoint (weights only, epoch 0)
-    python scripts/train_slotnarrative_stage1.py \\
-        --config configs/slotnarrative_stage1.yaml \\
-        --load_from ./outputs/slot_contrast/checkpoints/best.ckpt
-
-    # Resume interrupted training (full state)
-    python scripts/train_slotnarrative_stage1.py \\
-        --config configs/slotnarrative_stage1.yaml \\
-        --resume_from ./outputs/slotnarrative_stage1/checkpoints/last.ckpt
+See configs/slotnarrative_stage1.yaml for the training schedule.
 """
 
 import argparse
@@ -75,7 +27,6 @@ from pytorch_lightning.callbacks import (
 )
 from pytorch_lightning.loggers import TensorBoardLogger, CSVLogger
 
-from data import datamodules
 from data.video_chatgpt_dataset import VideoChatGPTDataModule
 from losses import SlotContrastLoss, ReconstructionLoss, SynergisticRepresentationLoss
 from losses.presence_loss import PresenceLoss
@@ -283,33 +234,6 @@ class TrainingSummaryCallback(Callback):
                 parts.append(f"{short}: {val.item() if isinstance(val, torch.Tensor) else val:.4f}")
         logging.info(" | ".join(parts))
 
-        # Slot positional-collapse / fragmentation diagnostics
-        # (logged when enabled). Fragmentation metrics are most informative
-        # on `obs` (patch-normalized) where mass is always 1, but we still
-        # log them for `seg` for completeness.
-        for name in ("seg", "obs"):
-            diag_keys = [
-                (f"val/diag_{name}/median_std", "med_std"),
-                (f"val/diag_{name}/positional_ratio", "pos%"),
-                (f"val/diag_{name}/dynamic_ratio", "dyn%"),
-                (f"val/diag_{name}/mass_conc_median", "conc"),
-                (f"val/diag_{name}/spatial_disp_median", "disp"),
-                (f"val/diag_{name}/frag_ratio", "frag%"),
-            ]
-            if name == "seg":
-                diag_keys.append((f"val/diag_{name}/dead_ratio", "dead%"))
-            present = [(k, s) for k, s in diag_keys if metrics.get(k, None) is not None]
-            if not present:
-                continue
-            d_parts = [f"  diag_{name}:"]
-            for k, s in present:
-                v = metrics[k]
-                v = v.item() if isinstance(v, torch.Tensor) else v
-                if s.endswith("%"):
-                    d_parts.append(f"{s}={v*100:.1f}%")
-                else:
-                    d_parts.append(f"{s}={v:.4f}")
-            logging.info(" ".join(d_parts))
         logging.info("-" * 70)
 
 
@@ -477,45 +401,6 @@ class SlotNarrativeStage1Module(pl.LightningModule):
         self.optimizer_cfg = cfg.get("optimizer", {})
         self.scheduler_cfg = cfg.get("scheduler", {})
 
-        # ---- In-train slot diagnostics ----
-        # Mirrors scripts/visualize_stage1_slot_grid.py:
-        #   centroids in normalized [0, 1] coords
-        #   positional: std < positional_thr (0.03)
-        #   dynamic   : std >= dynamic_thr   (0.07)
-        #   dead slot : mass < dead_mass_ratio * per-video median mass
-        # Computed batched on each validation step from outputs['attention']
-        # (slot-competitive, K-softmax) and outputs['attention_normalized']
-        # (patch-normalized, N-softmax). Mass-based metrics only make sense
-        # on slot-competitive 'attention'.
-        diag_cfg = cfg.get("diagnostics", {})
-        self.diag_centroid_enable = bool(diag_cfg.get("enable_centroid_stats", True))
-        self.diag_positional_thr = float(diag_cfg.get("centroid_std_positional_threshold", 0.03))
-        self.diag_dynamic_thr = float(diag_cfg.get("centroid_std_dynamic_threshold", 0.07))
-        self.diag_dead_mass_ratio = float(diag_cfg.get("dead_slot_mass_ratio", 0.05))
-        # Fragmentation diagnostics. centroid_std has a blind spot for the
-        # "scattered tile" failure mode: a slot whose mass jumps between
-        # disconnected tiles every frame still has large centroid_std and
-        # passes as "dynamic". To catch this we add two complementary metrics:
-        #   mass_concentration_topk: fraction of the slot's spatial-distribution
-        #     mass concentrated on the top P% patches. An object-like slot
-        #     concentrates mass in a contiguous region, so this is high (>0.6
-        #     typically); a fragmented slot spreads mass over many tiles, so
-        #     this is low (<0.4).
-        #   spatial_dispersion: per-frame second moment of the (mass-normalized)
-        #     spatial distribution, sum of var_x + var_y. Reference points:
-        #       tight peak (~object)        : < 0.03
-        #       uniform over [0,1]^2        : ~0.167 (= 2 * 1/12)
-        #       fragmented but image-spread : 0.05 ~ 0.15
-        # A slot is flagged as fragmented if mass_concentration is below
-        # `fragmentation_concentration_threshold` while spatial_dispersion is
-        # above `fragmentation_dispersion_threshold`.
-        self.diag_frag_topk_frac = float(diag_cfg.get("fragmentation_topk_fraction", 0.03))
-        self.diag_frag_conc_thr = float(diag_cfg.get("fragmentation_concentration_threshold", 0.40))
-        self.diag_frag_disp_thr = float(diag_cfg.get("fragmentation_dispersion_threshold", 0.06))
-        # Also run the diag on a small subset of training steps for an even
-        # finer-grained curve. Disabled by default to keep training_step lean.
-        self.diag_train_every_n_steps = int(diag_cfg.get("train_every_n_steps", 0))
-
     # ================================================================
     # Forward
     # ================================================================
@@ -548,14 +433,6 @@ class SlotNarrativeStage1Module(pl.LightningModule):
         total_loss = self._compute_losses(outputs, batch, prefix="train")
         self.log("train/loss", total_loss, prog_bar=True, sync_dist=True, on_step=True, on_epoch=True)
 
-        # Optional in-train slot diagnostics (off by default). Useful when
-        # we want a finer time-resolution curve than val_check_interval.
-        if (
-            self.diag_centroid_enable
-            and self.diag_train_every_n_steps > 0
-            and (self.global_step + 1) % self.diag_train_every_n_steps == 0
-        ):
-            self._log_slot_centroid_diagnostics(outputs, prefix="train")
         return total_loss
 
     # ================================================================
@@ -582,152 +459,8 @@ class SlotNarrativeStage1Module(pl.LightningModule):
         total_loss = self._compute_losses(outputs, batch, prefix="val")
         self.log("val/loss", total_loss, prog_bar=True, sync_dist=True, on_epoch=True)
 
-        # Slot positional-collapse diagnostics: median centroid_std,
-        # positional / dynamic / dead slot ratios. Logged every val step and
-        # averaged across the validation epoch by PL.
-        if self.diag_centroid_enable:
-            self._log_slot_centroid_diagnostics(outputs, prefix="val")
         return total_loss
 
-    # ================================================================
-    # Slot positional-collapse diagnostics
-    # ================================================================
-
-    @staticmethod
-    def _slot_centroid_metrics(
-        attn: torch.Tensor,
-        positional_thr: float,
-        dynamic_thr: float,
-        dead_mass_ratio: float,
-        frag_topk_frac: float = 0.03,
-        frag_conc_thr: float = 0.40,
-        frag_disp_thr: float = 0.06,
-    ) -> Dict[str, torch.Tensor]:
-        """Compute batched slot-centroid and fragmentation statistics.
-
-        Args:
-            attn: (B, T, K, N) or (B, T, K, H, W) attention.
-            positional_thr / dynamic_thr: thresholds on per-(video, slot)
-                centroid std (in normalized [0, 1] coords).
-            dead_mass_ratio: a slot is "dead" if its mean mass over T is
-                below this fraction of the per-video median mass.
-            frag_topk_frac: fraction of patches used to compute mass
-                concentration (default 10%).
-            frag_conc_thr / frag_disp_thr: thresholds used to flag a slot as
-                fragmented (low concentration AND high spatial dispersion).
-
-        Returns:
-            Dict of scalar tensors with centroid stats plus fragmentation
-            metrics (mass_conc_median, spatial_disp_median, frag_ratio).
-        """
-        if attn.dim() == 4:
-            B, T, K, N = attn.shape
-            ph = int(math.isqrt(N))
-            if ph * ph != N:
-                ph = max(int(round(math.sqrt(N))), 1)
-            pw = max(N // ph, 1)
-            attn = attn.reshape(B, T, K, ph, pw)
-        else:
-            B, T, K, ph, pw = attn.shape
-
-        attn = attn.detach().float()
-        device = attn.device
-
-        ys = torch.linspace(0.0, 1.0, ph, device=device)
-        xs = torch.linspace(0.0, 1.0, pw, device=device)
-        yy, xx = torch.meshgrid(ys, xs, indexing="ij")
-
-        mass = attn.sum(dim=(-1, -2)).clamp_min(1e-6)                  # (B, T, K)
-        cx = (attn * xx).sum(dim=(-1, -2)) / mass
-        cy = (attn * yy).sum(dim=(-1, -2)) / mass
-        centroids = torch.stack([cx, cy], dim=-1)                       # (B, T, K, 2)
-
-        if T >= 2:
-            std_xy = centroids.std(dim=1, unbiased=False)               # (B, K, 2)
-            slot_std = std_xy.norm(dim=-1)                              # (B, K)
-        else:
-            slot_std = torch.zeros(B, K, device=device)
-
-        mass_mean = mass.mean(dim=1)                                    # (B, K)
-        mass_median = mass_mean.median(dim=1, keepdim=True).values.clamp_min(1e-6)
-        dead_mask = mass_mean < (dead_mass_ratio * mass_median)
-        positional_mask = slot_std < positional_thr
-        dynamic_mask = slot_std >= dynamic_thr
-
-        # ---- Fragmentation metrics on the mass-normalized spatial dist ----
-        # spatial_dist[b,t,k,h,w] = attn / mass, so sum_{h,w} = 1 for every
-        # (b,t,k). This makes the metrics mass-invariant and meaningful for
-        # both slot-competitive ('attention', mass<=1) and patch-normalized
-        # ('attention_normalized', mass=1) inputs.
-        spatial_dist = attn / mass.unsqueeze(-1).unsqueeze(-1)
-        N = ph * pw
-        k_top = max(1, int(round(N * float(frag_topk_frac))))
-        flat = spatial_dist.flatten(-2)                                 # (B, T, K, N)
-        topk_vals, _ = flat.topk(k_top, dim=-1)
-        mass_concentration = topk_vals.sum(dim=-1)                      # (B, T, K)
-
-        diff_x = xx[None, None, None] - cx[..., None, None]
-        diff_y = yy[None, None, None] - cy[..., None, None]
-        spatial_var = (spatial_dist * (diff_x.pow(2) + diff_y.pow(2))).sum(dim=(-1, -2))
-        # (B, T, K)
-
-        conc_per_slot = mass_concentration.mean(dim=1)                  # (B, K)
-        disp_per_slot = spatial_var.mean(dim=1)                         # (B, K)
-        frag_mask = (conc_per_slot < float(frag_conc_thr)) & (
-            disp_per_slot > float(frag_disp_thr)
-        )
-
-        return {
-            "median_std": slot_std.median(),
-            "mean_std": slot_std.mean(),
-            "p25_std": slot_std.flatten().quantile(0.25),
-            "p75_std": slot_std.flatten().quantile(0.75),
-            "positional_ratio": positional_mask.float().mean(),
-            "dynamic_ratio": dynamic_mask.float().mean(),
-            "dead_ratio": dead_mask.float().mean(),
-            "mass_mean": mass_mean.mean(),
-            "mass_conc_median": conc_per_slot.median(),
-            "mass_conc_mean": conc_per_slot.mean(),
-            "spatial_disp_median": disp_per_slot.median(),
-            "spatial_disp_mean": disp_per_slot.mean(),
-            "frag_ratio": frag_mask.float().mean(),
-        }
-
-    def _log_slot_centroid_diagnostics(self, outputs: Dict[str, Any], prefix: str = "val") -> None:
-        """Log centroid_std/positional/dynamic/dead metrics for both
-        'attention' (slot-competitive, used for segmentation) and
-        'attention_normalized' (patch-distribution, used for stats).
-        """
-        attn_seg = outputs.get("attention", None)         # sum_K = 1
-        attn_obs = outputs.get("attention_normalized", None)  # sum_N = 1
-        if attn_seg is None and attn_obs is None:
-            return
-
-        log_kw = {"sync_dist": True, "on_epoch": True}
-        if prefix == "train":
-            log_kw["on_step"] = True
-
-        for name, attn in (("seg", attn_seg), ("obs", attn_obs)):
-            if attn is None:
-                continue
-            metrics = self._slot_centroid_metrics(
-                attn,
-                positional_thr=self.diag_positional_thr,
-                dynamic_thr=self.diag_dynamic_thr,
-                dead_mass_ratio=self.diag_dead_mass_ratio,
-                frag_topk_frac=self.diag_frag_topk_frac,
-                frag_conc_thr=self.diag_frag_conc_thr,
-                frag_disp_thr=self.diag_frag_disp_thr,
-            )
-            base = f"{prefix}/diag_{name}"
-            # Mass-based metrics are only meaningful on the slot-competitive
-            # 'attention' (rows sum to 1 over slots, so mass = how much of
-            # the frame this slot "owns"). For 'attention_normalized'
-            # (rows sum to 1 over patches), mass is identically 1.
-            for mname, mval in metrics.items():
-                if name != "seg" and mname in {"dead_ratio", "mass_mean"}:
-                    continue
-                self.log(f"{base}/{mname}", mval, **log_kw)
 
     # ================================================================
     # Loss computation
@@ -1098,21 +831,8 @@ def main():
             crop_scale_range=tuple(aug_cfg.get("crop_scale_range", (0.7, 1.0))),
             crop_ratio_range=tuple(aug_cfg.get("crop_ratio_range", (0.9, 1.1))),
         )
-    elif data_type == "movi":
-        # MOVi-C ablation path: cfg.data must point at a movi data config file,
-        # e.g. data: { config: configs/data/movi_c_stage1.yaml, data_dir: ./dataset }
-        movi_cfg = cfg.get("data", {})
-        sub_config = movi_cfg.get("config")
-        sub_data_dir = movi_cfg.get("data_dir", "./dataset")
-        if not sub_config:
-            raise ValueError(
-                "cfg.data.config is required for data_type=movi; point it at a "
-                "MOVi data yaml (e.g. configs/data/movi_c_stage1.yaml)."
-            )
-        sub_data_cfg = load_config(sub_config)
-        data_module = datamodules.build(sub_data_cfg, data_dir=sub_data_dir)
     else:
-        raise ValueError(f"Unknown data_type: {data_type}")
+        raise ValueError("This package uses data_type=real_video.")
 
     # ---- Model ----
     module = SlotNarrativeStage1Module(cfg)
@@ -1166,21 +886,6 @@ def main():
         if module.use_presence:
             loss_banner += f", L_exist={module.presence_weight}"
         logging.info(loss_banner)
-        if module.diag_centroid_enable:
-            diag_banner = (
-                f"Slot diagnostics: ON | "
-                f"positional<{module.diag_positional_thr} | "
-                f"dynamic>={module.diag_dynamic_thr} | "
-                f"dead_mass<{module.diag_dead_mass_ratio} * median"
-            )
-            if module.diag_train_every_n_steps > 0:
-                diag_banner += f" | train_every={module.diag_train_every_n_steps} steps"
-            logging.info(diag_banner)
-            logging.info(
-                f"  Fragmentation: top{int(module.diag_frag_topk_frac * 100)}% "
-                f"conc<{module.diag_frag_conc_thr} AND "
-                f"disp>{module.diag_frag_disp_thr} -> flagged"
-            )
         total_p = sum(p.numel() for p in module.parameters())
         train_p = sum(p.numel() for p in module.parameters() if p.requires_grad)
         logging.info(f"Params: {total_p/1e6:.2f}M total, {train_p/1e6:.2f}M trainable")

@@ -843,5 +843,3 @@ def test_dataset():
     print(f"Video range: [{sample['video'].min():.3f}, {sample['video'].max():.3f}]")
 
 
-if __name__ == "__main__":
-    test_dataset()
